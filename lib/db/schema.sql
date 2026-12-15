@@ -1171,3 +1171,38 @@ CREATE TABLE IF NOT EXISTS chat_rate_limits (
 );
 CREATE INDEX IF NOT EXISTS chat_rate_limits_bucket ON chat_rate_limits(minute_bucket);
 ALTER TABLE chat_rate_limits ENABLE ROW LEVEL SECURITY;
+
+-- Supabase exposes tables in `public` through its Data API. These application-
+-- managed tables contain private operational, financial, driver, customer, or
+-- token-bearing data, so API roles must not be able to read or mutate them.
+-- Enable RLS without policies: `anon` and `authenticated` are denied by
+-- default, while the server connects as the table owner and continues working.
+-- Keep this list in sync with the `RLS Disabled in Public` linter findings.
+ALTER TABLE public.driver_ledger ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.driver_location_pings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.driver_trips ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.promotions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.promotion_redemptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.music_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.drivers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.driver_documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.return_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.community_offers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.community_offer_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.square_sync_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.square_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.inventory_movements ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.whatsapp_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.whatsapp_conversations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.channel_publications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.music_collections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.music_collection_tracks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.music_tracks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.music_schedules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.music_player ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.feedback_invites ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.google_review_drafts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.delivery_zones ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.social_posts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.blog_posts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.broadcast_logs ENABLE ROW LEVEL SECURITY;

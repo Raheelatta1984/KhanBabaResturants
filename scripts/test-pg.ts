@@ -2935,7 +2935,7 @@ async function main() {
   // The engine under test has no API roles, so the check must stay silent here…
   check("outside Supabase the API-exposure check reports nothing", !findings.some((finding) => finding.code === "SEC_TABLES_OPEN_TO_API"));
   // …and must speak up once they exist, as they do in production.
-  await db.exec("CREATE ROLE anon NOLOGIN; GRANT SELECT ON ALL TABLES IN SCHEMA public TO anon; GRANT INSERT ON whatsapp_messages TO anon;");
+  await db.exec("CREATE ROLE anon NOLOGIN; GRANT SELECT ON ALL TABLES IN SCHEMA public TO anon; GRANT INSERT ON whatsapp_messages TO anon; ALTER TABLE whatsapp_messages DISABLE ROW LEVEL SECURITY; ALTER TABLE orders DISABLE ROW LEVEL SECURITY;");
   const exposure = (await inspectSystem(db)).findings.find((finding) => finding.code === "SEC_TABLES_OPEN_TO_API");
   const exposedTables = (exposure?.evidence?.tables ?? []) as string[];
   check("a table the public API role can read, with row level security off, is reported", exposedTables.includes("whatsapp_messages") && exposedTables.includes("orders"), exposedTables.length);
@@ -2954,8 +2954,38 @@ async function main() {
     "…and the application, as owner, still reads and writes that table",
     Number((await db.one<{ c: number }>("SELECT COUNT(*) AS c FROM whatsapp_messages")).c) >= 0,
   );
-  await db.exec("ALTER TABLE whatsapp_messages DISABLE ROW LEVEL SECURITY; REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon; DROP ROLE anon;");
+  await db.exec("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon; DROP ROLE anon; ALTER TABLE whatsapp_messages ENABLE ROW LEVEL SECURITY; ALTER TABLE orders ENABLE ROW LEVEL SECURITY;");
   check("with the API role gone the finding is gone", !(await inspectSystem(db)).findings.some((finding) => finding.code === "SEC_TABLES_OPEN_TO_API"));
+
+  // Every relation flagged by the Supabase linter is closed to Data API roles.
+  // RLS is enabled with no policies, so the public/anon roles cannot see these
+  // rows; the application connects as owner and remains unaffected.
+  const protectedTables = [
+    "driver_ledger", "driver_location_pings", "driver_trips", "promotions",
+    "promotion_redemptions", "music_requests", "drivers", "driver_documents",
+    "return_requests", "community_offers", "community_offer_events",
+    "square_sync_records", "square_transactions", "inventory_movements",
+    "whatsapp_messages", "whatsapp_conversations", "channel_publications",
+    "music_collections", "music_collection_tracks", "music_tracks",
+    "music_schedules", "music_player", "feedback_invites",
+    "google_review_drafts", "delivery_zones", "social_posts", "blog_posts",
+    "broadcast_logs",
+  ];
+  const protectedState = await db.query<{ table_name: string; rls_enabled: boolean; policy_count: number }>(
+    `SELECT requested.table_name, COALESCE(c.relrowsecurity, FALSE) AS rls_enabled,
+            (SELECT COUNT(*)::int FROM pg_policies p
+             WHERE p.schemaname = 'public' AND p.tablename = requested.table_name) AS policy_count
+     FROM unnest($1::text[]) AS requested(table_name)
+     LEFT JOIN pg_class c ON c.oid = to_regclass('public.' || requested.table_name)
+     ORDER BY requested.table_name`,
+    [protectedTables],
+  );
+  check(
+    "all 28 tables from the Supabase RLS linter report are enabled with no API policies",
+    protectedState.length === protectedTables.length &&
+      protectedState.every((table) => table.rls_enabled && table.policy_count === 0),
+    protectedState.filter((table) => !table.rls_enabled || table.policy_count !== 0),
+  );
 
   // The schema is applied one statement at a time on real Postgres. Its one
   // DO block must survive the splitter whole, or the site would not start.
