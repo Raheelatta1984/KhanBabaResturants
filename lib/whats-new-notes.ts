@@ -95,5 +95,15 @@ export const RELEASE_NOTES: BundledReleaseNote[] = [
       "category": "feature",
       "version": "3.8.0"
     }
+  },
+  {
+    "prNumber": 30,
+    "note": {
+      "title": "Private database tables are protected",
+      "summary": "We tightened database access to protect driver, payment, messaging, and token data from public API access.",
+      "body": "Row-level security now protects all 28 public tables identified in the Supabase security report. Anonymous and authenticated API roles are denied access; the restaurant server continues to manage these records securely.",
+      "category": "ops",
+      "version": "3.8.1"
+    }
   }
 ];
