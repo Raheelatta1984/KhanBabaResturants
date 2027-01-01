@@ -467,28 +467,27 @@ for phrase in "Whalan 2770" "7-day content calendar" "which WhatsApp token works
   fi
 done
 # The newest release must be first on the feed, and the homepage must show the
-# recent releases. The titles come from the bundled notes, so this survives a
-# release instead of rotting when a new note title retires an old phrase — a
-# hard-coded phrase list here is what silently killed CI after PR 35 (grep
-# found nothing, pipefail aborted the script with no FAIL printed).
-read -r NEWEST_TITLE SECOND_TITLE <<TITLES
-$(node -e '
-  const fs = require("fs");
-  const files = fs.readdirSync("whats-new").filter((n) => /^pr-\d+\.json$/.test(n));
-  const notes = files
-    .map((f) => ({ pr: Number(f.match(/\d+/)[0]), ...JSON.parse(fs.readFileSync(`whats-new/${f}`, "utf8")) }))
-    .sort((a, b) => a.pr - b.pr);
-  const newest = notes[notes.length - 1];
-  const second = notes[notes.length - 2] ?? newest;
-  process.stdout.write(`${newest.title}\n${second.title}`);
-')
-TITLES
+# recent releases. The titles come from the compiled notes module (CI moves the
+# whats-new/ folder away before this script runs — the server must not read it
+# at runtime — so the folder is not a source the test may rely on either). This
+# survives a release instead of rotting when a new note title retires an old
+# phrase — a hard-coded phrase list here is what silently killed CI after
+# PR 35 (grep found nothing, pipefail aborted the script with no FAIL printed).
+TITLES_RAW="$(npx tsx -e '
+  import { RELEASE_NOTES } from "./lib/whats-new-notes";
+  const byPr = [...RELEASE_NOTES].sort((a, b) => a.prNumber - b.prNumber);
+  const newest = byPr[byPr.length - 1];
+  const second = byPr[byPr.length - 2] ?? newest;
+  process.stdout.write(`${newest.note.title}\n${second.note.title}`);
+')"
+NEWEST_TITLE=$(printf '%s\n' "$TITLES_RAW" | sed -n '1p')
+SECOND_TITLE=$(printf '%s\n' "$TITLES_RAW" | sed -n '2p')
 NEWEST_AT=$(printf '%s' "$WN" | { grep -boF "$NEWEST_TITLE" || true; } | head -1 | cut -d: -f1)
 SECOND_AT=$(printf '%s' "$WN" | { grep -boF "$SECOND_TITLE" || true; } | head -1 | cut -d: -f1)
 if [ -n "$NEWEST_AT" ] && [ -n "$SECOND_AT" ] && [ "$NEWEST_AT" -lt "$SECOND_AT" ]; then
   echo "  ok   the newest release is listed first"
 else
-  echo "  FAIL the newest release („$NEWEST_TITLE“) is not ahead of („$SECOND_TITLE“) on the feed"
+  echo "  FAIL the newest release ($NEWEST_TITLE) is not ahead of ($SECOND_TITLE) on the feed"
   fail=1
 fi
 HOME_NEW=$(curl -s "$BASE/" | { grep -oF "$NEWEST_TITLE" || true; } | head -1 | wc -l)
