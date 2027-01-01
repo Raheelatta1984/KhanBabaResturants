@@ -23,8 +23,18 @@ const PROVIDER_LABEL: Record<string, string> = {
   simulated: "Local courier (sandbox)",
 };
 
-export default async function DeliveryPage() {
+const FOCUS_STYLE = {
+  borderColor: "rgba(243,171,63,0.75)",
+  boxShadow: "0 0 0 2px rgba(243,171,63,0.22)",
+} as const;
+
+export default async function DeliveryPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ focus?: string }>;
+}) {
   const session = await requireRole(["admin", "manager", "delivery"]);
+  const { focus } = await searchParams;
   const db = await getDb();
 
   const [awaitingDispatch, inTransit, pickups, completedToday, uberLive, partners] =
@@ -204,7 +214,11 @@ export default async function DeliveryPage() {
                   const margin = charged - cost;
                   const unpaid = order.payment_status !== "paid";
                   return (
-                    <article key={order.id} className="panel">
+                    <article
+                      key={order.id}
+                      className="panel"
+                      style={order.code === focus ? FOCUS_STYLE : undefined}
+                    >
                       <div
                         style={{
                           display: "flex",
@@ -343,7 +357,11 @@ export default async function DeliveryPage() {
                 inTransit.map(async (order) => {
                   const job = await getLatestJob(db, order.id);
                   return (
-                    <article key={order.id} className="panel">
+                    <article
+                      key={order.id}
+                      className="panel"
+                      style={order.code === focus ? FOCUS_STYLE : undefined}
+                    >
                       <div
                         style={{
                           display: "flex",

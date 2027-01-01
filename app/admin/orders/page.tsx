@@ -30,9 +30,9 @@ const FILTERS = [
 export default async function AdminOrdersPage({
   searchParams,
 }: {
-  searchParams: Promise<{ status?: string }>;
+  searchParams: Promise<{ status?: string; focus?: string }>;
 }) {
-  const { status } = await searchParams;
+  const { status, focus } = await searchParams;
   const filter = FILTERS.find((entry) => entry.key === status) ?? FILTERS[0];
   const db = await getDb();
   const [orders, totals] = await Promise.all([
@@ -91,7 +91,14 @@ export default async function AdminOrdersPage({
               </tr>
             ) : (
               orders.map((order) => (
-                <tr key={order.id}>
+                <tr
+                  key={order.id}
+                  style={
+                    order.code === focus
+                      ? { background: "rgba(243,171,63,0.12)" }
+                      : undefined
+                  }
+                >
                   <td>
                     <b>{order.code}</b>
                     {order.priority ? (

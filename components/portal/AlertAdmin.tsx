@@ -113,6 +113,15 @@ function PrefsControls({
           />
           Show banner + notification
         </label>
+        <label className="check" title="The screen reads the order out loud — customer, location, items and whether the money is already paid — so staff away from the screen still hear it.">
+          <input
+            type="checkbox"
+            checked={prefs.speak}
+            disabled={disabled || !prefs.enabled}
+            onChange={(e) => onChange({ ...prefs, speak: e.target.checked })}
+          />
+          Read the order out loud
+        </label>
       </div>
     </div>
   );

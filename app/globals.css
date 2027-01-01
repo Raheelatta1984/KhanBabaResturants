@@ -1502,6 +1502,20 @@ a.order-card:hover { border-color: var(--line-strong); transform: translateY(-1p
 }
 .alert-banner-icon { color: var(--accent); flex-shrink: 0; padding-top: 2px; }
 .alert-banner-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+/* The two things the banner shouts: where the customer is, and whether the
+   money is already in. The spoken line says the rest. */
+.alert-highlights { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.alert-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  border-radius: 999px; padding: 3px 9px;
+  font-size: 0.72rem; font-weight: 600; line-height: 1.3;
+  border: 1px solid var(--line);
+  background: var(--surface-2); color: var(--text);
+}
+.alert-chip-place { border-color: rgba(243, 171, 63, 0.45); color: var(--accent); }
+.alert-chip-paid { border-color: rgba(95, 211, 154, 0.5); color: var(--green); background: var(--green-soft); }
+.alert-chip-due { border-color: rgba(255, 122, 107, 0.5); color: var(--red); background: var(--red-soft); }
+.alert-chip-refunded { border-color: var(--line); color: var(--muted); }
 .alert-enable {
   display: flex; gap: 10px; align-items: center; text-align: left;
   background: var(--surface); color: var(--text); cursor: pointer;

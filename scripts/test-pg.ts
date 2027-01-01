@@ -3668,7 +3668,7 @@ async function main() {
   try {
     await setDepartmentAlertDefaults(db, alertKitchen, {
       ...DEFAULT_ALERT_PREFS,
-      kitchen_new_ticket: { enabled: true, sound: "soft-chime", volume: 10, repeat: 1, banner: true },
+      kitchen_new_ticket: { enabled: true, sound: "soft-chime", volume: 10, repeat: 1, banner: true, speak: true },
     });
   } catch (error) {
     kitchenDenied = error instanceof AlertError && error.status === 403;
@@ -3683,7 +3683,7 @@ async function main() {
   let kitchenOverrideDenied = false;
   try {
     await setStaffAlertOverride(db, alertKitchen, alertKitchen.id, {
-      kitchen_new_ticket: { enabled: false, sound: "off", volume: 0, repeat: 1, banner: true },
+      kitchen_new_ticket: { enabled: false, sound: "off", volume: 0, repeat: 1, banner: true, speak: false },
     });
   } catch (error) {
     kitchenOverrideDenied = error instanceof AlertError && error.status === 403;
@@ -3693,7 +3693,7 @@ async function main() {
   // The administrator sets a department default, then one login's override on top.
   const savedDefaults = await setDepartmentAlertDefaults(db, alertAdmin, {
     ...DEFAULT_ALERT_PREFS,
-    counter_new_order: { enabled: true, sound: "melodic", volume: 70, repeat: 2, banner: true },
+    counter_new_order: { enabled: true, sound: "melodic", volume: 70, repeat: 2, banner: true, speak: true },
   });
   check(
     "an administrator's department default is stored",
@@ -3710,7 +3710,7 @@ async function main() {
     resolvedForKitchen.prefs.kitchen_new_ticket,
   );
   await setStaffAlertOverride(db, alertAdmin, alertKitchen.id, {
-    kitchen_new_ticket: { enabled: true, sound: "bell", volume: 40, repeat: 1, banner: false },
+    kitchen_new_ticket: { enabled: true, sound: "bell", volume: 40, repeat: 1, banner: false, speak: true },
   });
   const overridden = await resolveStaffAlertPrefs(db, alertKitchen);
   check(
@@ -3885,8 +3885,165 @@ async function main() {
     /REPEAT_MS\s*=\s*5000/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
       /data\.live/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
       /setInterval\(\(\) => \{/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
-      /\/order\/\$\{/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
       /live/.test(read("app/api/ops/alerts/route.ts")),
+  );
+
+  // --- Spoken alerts + the desk's own "Open order"
+  // The alert row records the facts of the order at the hand-off, so the
+  // screen can say them out loud. The announcement names the customer, their
+  // location, every item, the total and whether the money is already paid.
+  const voice = await import("../lib/staff-voice");
+  const ringingAlert = (
+    await listAlertsSince(db, "counter", 0, 200)
+  ).find(
+    (a) =>
+      a.event_type === "counter_new_order" &&
+      a.order_code === ringingOrder.order.code,
+  );
+  const facts = voice.parseSpokenFacts(ringingAlert?.speech ?? null);
+  check(
+    "an alert row carries the facts of its order for the spoken announcement",
+    Boolean(facts) &&
+      facts?.customerName === "Ringing Customer" &&
+      facts?.channel === "delivery" &&
+      facts?.items.length === 1 &&
+      facts?.totalCents === ringingOrder.order.total_cents &&
+      facts?.paymentStatus === ringingOrder.order.payment_status,
+    facts,
+  );
+  const counterLine = voice.speakStaffAlert(
+    "counter_new_order",
+    facts!,
+    "Ayesha Khan",
+  );
+  check(
+    "the counter announcement addresses the signed-in staff by name, names the channel, the customer, their location and the code",
+    /Ayesha Khan/.test(counterLine ?? "") &&
+      /attention counter/i.test(counterLine ?? "") &&
+      /new order for delivery/i.test(counterLine ?? "") &&
+      /Ringing Customer/.test(counterLine ?? "") &&
+      /9 Bulolo Drive, Whalan/.test(counterLine ?? "") &&
+      /K B .* dash /.test(counterLine ?? ""),
+    counterLine,
+  );
+  check(
+    "…and it says out loud whether the money is already in or due at the counter",
+    /Total .* dollars/.test(counterLine ?? "") &&
+      /paid online/i.test(counterLine ?? ""),
+    counterLine,
+  );
+
+  // The other side of the same sentence: an order the customer chose to pay at
+  // the counter must be announced as money to collect, and the banner must
+  // shout it — this is what stops a walk-out.
+  const payAtCounter = await createOrder(db, {
+    channel: "pickup",
+    customerName: "Counter Payer",
+    phone: "0433333334",
+    paymentMethod: "counter",
+    items: [{ itemId: items[0].id, variantId: items[0].variants[0].id, qty: 2 }],
+  });
+  const payAlert = (await listAlertsSince(db, "counter", 0, 200)).find(
+    (a) =>
+      a.event_type === "counter_new_order" &&
+      a.order_code === payAtCounter.order.code,
+  );
+  const payFacts = voice.parseSpokenFacts(payAlert?.speech ?? null);
+  const payLine = voice.speakStaffAlert("counter_new_order", payFacts!, "Ayesha Khan");
+  check(
+    "an order paid at the counter is announced as money to collect, with the click & collect channel",
+    /click and collect/i.test(payLine ?? "") &&
+      /payment due at the counter/i.test(payLine ?? "") &&
+      !/paid online/i.test(payLine ?? ""),
+    payLine,
+  );
+  check(
+    "the banner shouts the customer's location and the payment state",
+    voice.alertHighlight(payFacts!).paymentTone === "due" &&
+      /pay at counter/i.test(voice.alertHighlight(payFacts!).payment) &&
+      voice.alertHighlight(payFacts!).place === "Click & collect at the counter" &&
+      voice.alertHighlight(facts!).place === "9 Bulolo Drive, Whalan" &&
+      voice.alertHighlight(facts!).paymentTone === "paid" &&
+      /don't ask for payment/i.test(voice.alertHighlight(facts!).payment),
+  );
+  const kitchenLine = voice.speakStaffAlert(
+    "kitchen_new_ticket",
+    facts!,
+    "Chef Bilal",
+  );
+  check(
+    "the kitchen announcement asks for preparation by name and reads the items in full",
+    /Chef Bilal/.test(kitchenLine ?? "") &&
+      /attention kitchen/i.test(kitchenLine ?? "") &&
+      /new order request for preparation/i.test(kitchenLine ?? "") &&
+      /please prepare/i.test(kitchenLine ?? "") &&
+      new RegExp(`3\\s+${String(facts!.items[0].name).slice(0, 8).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(
+        kitchenLine ?? "",
+      ),
+    kitchenLine,
+  );
+
+  check(
+    "the spoken facts round-trip through the stored JSON",
+    voice.parseSpokenFacts(JSON.stringify(facts))?.items.length === facts?.items.length &&
+      voice.parseSpokenFacts("not json") === null &&
+      voice.parseSpokenFacts(null) === null,
+  );
+
+  // "Open order" must open the DESK's own screen with that ticket highlighted —
+  // never the customer's tracking page.
+  const watcherSource = read("components/portal/StaffAlertWatcher.tsx");
+  check(
+    "Open order goes to the desk's own screen, not the customer's tracking page",
+    /focusHrefFor\(role, alert\.order_code/.test(watcherSource) &&
+      !/href:\s*alert\.order_code\s*\?\s*`\/order\/\$\{/.test(watcherSource) &&
+      /`\/counter\?focus=\$\{code\}`/.test(watcherSource) &&
+      /`\/kitchen\?focus=\$\{code\}`/.test(watcherSource) &&
+      /`\/delivery\?focus=\$\{code\}`/.test(watcherSource) &&
+      /`\/admin\/orders\?focus=\$\{code\}`/.test(watcherSource),
+    watcherSource.slice(0, 200),
+  );
+  check(
+    "counter, kitchen, delivery and admin orders all highlight ?focus=",
+    /searchParams: Promise<\{ focus\?: string \}>/.test(read("app/counter/page.tsx")) &&
+      /order\.code === focus/.test(read("app/counter/page.tsx")) &&
+      /order\.code === focus/.test(read("app/kitchen/page.tsx")) &&
+      /searchParams: Promise<\{ focus\?: string \}>/.test(read("app/delivery/page.tsx")) &&
+      /order\.code === focus/.test(read("app/delivery/page.tsx")) &&
+      /focus\?: string/.test(read("app/admin/orders/page.tsx")) &&
+      /order\.code === focus/.test(read("app/admin/orders/page.tsx")),
+  );
+
+  // Speech is an administrator choice, like the sound: the watcher reads what
+  // it is given and the admin screen is the only place it is set.
+  check(
+    "the watcher reads the announcement aloud only when the administrator enabled speech",
+    /prefs\.speak/.test(watcherSource) &&
+      /speakStaffAlert\(alert\.event_type/.test(watcherSource) &&
+      /speakAlert\(/.test(watcherSource) &&
+      /\/speak:\s*true|speak:\s*true/.test(read("lib/alerts.ts")) &&
+      /speak:.*boolean/.test(read("lib/alerts.ts")) &&
+      /prefs\.speak/.test(read("components/portal/AlertAdmin.tsx")) &&
+      /Read the order out loud/.test(read("components/portal/AlertAdmin.tsx")),
+  );
+  check(
+    "the announcement is spoken in sentence-sized pieces and unlocked by a tap",
+    /splitForSpeech/.test(read("components/portal/alert-speech.ts")) &&
+      /unlockAlertSpeech/.test(read("components/portal/alert-speech.ts")) &&
+      /unlockAlertSpeech\(\)/.test(watcherSource) &&
+      /stopAlertSpeech\(\)/.test(watcherSource),
+  );
+  check(
+    "speech prefs are clamped and survive a round trip through the store",
+    normalizeAlertPrefs(
+      { enabled: true, sound: "bell", volume: 60, repeat: 1, banner: true, speak: false },
+      DEFAULT_ALERT_PREFS.counter_new_order,
+    ).speak === false &&
+      normalizeAlertPrefs(
+        { enabled: true, sound: "bell", volume: 60, repeat: 1, banner: true },
+        DEFAULT_ALERT_PREFS.counter_new_order,
+      ).speak === true &&
+      DEFAULT_ALERT_PREFS.counter_new_order.speak === true,
   );
   check(
     "the driver portal polls for newly assigned jobs and sounds a chime",

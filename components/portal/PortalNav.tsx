@@ -91,7 +91,7 @@ export function PortalNav({
       </div>
       {/* New-order sounds for this login's departments. The sound itself is
           chosen by an administrator in Master alert setup; this only plays it. */}
-      <StaffAlertWatcher role={role} />
+      <StaffAlertWatcher role={role} staffName={name} />
     </header>
   );
 }

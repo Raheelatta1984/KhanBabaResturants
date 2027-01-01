@@ -55,6 +55,12 @@ export type AlertPrefs = {
   repeat: number;
   /** Show the on-screen banner (and a browser notification, if allowed). */
   banner: boolean;
+  /**
+   * Read the alert out loud, in words, naming the customer, the order, every
+   * item and whether the money is already paid. This is what reaches a staff
+   * member who is nowhere near the screen — see lib/staff-voice.ts.
+   */
+  speak: boolean;
 };
 
 export type AlertPrefsByEvent = Record<AlertEventType, AlertPrefs>;
@@ -188,11 +194,11 @@ export function readyEventForChannel(channel: string): AlertEventType {
  * chime for the courier desk and a soft chime for collection.
  */
 export const DEFAULT_ALERT_PREFS: AlertPrefsByEvent = {
-  counter_new_order: { enabled: true, sound: "bell", volume: 80, repeat: 1, banner: true },
-  kitchen_new_ticket: { enabled: true, sound: "urgent", volume: 85, repeat: 1, banner: true },
-  delivery_ready: { enabled: true, sound: "melodic", volume: 80, repeat: 1, banner: true },
-  collection_ready: { enabled: true, sound: "soft-chime", volume: 75, repeat: 1, banner: true },
-  ready_to_serve: { enabled: true, sound: "soft-chime", volume: 70, repeat: 1, banner: true },
+  counter_new_order: { enabled: true, sound: "bell", volume: 80, repeat: 1, banner: true, speak: true },
+  kitchen_new_ticket: { enabled: true, sound: "urgent", volume: 85, repeat: 1, banner: true, speak: true },
+  delivery_ready: { enabled: true, sound: "melodic", volume: 80, repeat: 1, banner: true, speak: true },
+  collection_ready: { enabled: true, sound: "soft-chime", volume: 75, repeat: 1, banner: true, speak: true },
+  ready_to_serve: { enabled: true, sound: "soft-chime", volume: 70, repeat: 1, banner: true, speak: true },
 };
 
 export function defaultAlertPrefs(): AlertPrefsByEvent {
@@ -215,6 +221,7 @@ export function normalizeAlertPrefs(value: unknown, fallback: AlertPrefs): Alert
       : fallback.volume,
     repeat: Number.isFinite(repeat) ? Math.min(3, Math.max(1, repeat)) : fallback.repeat,
     banner: raw.banner === undefined ? fallback.banner : Boolean(raw.banner),
+    speak: raw.speak === undefined ? fallback.speak : Boolean(raw.speak),
   };
 }
 

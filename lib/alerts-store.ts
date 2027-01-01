@@ -40,6 +40,7 @@ import {
   type AlertPrefs,
   type AlertPrefsByEvent,
 } from "./alerts";
+import type { SpokenOrderFacts } from "./staff-voice";
 
 export class AlertError extends Error {
   status: number;
@@ -187,6 +188,8 @@ export type StaffAlertEventRow = {
   created_at: string;
   /** The order's status when the feed was read (null when the order is gone). */
   order_status: string | null;
+  /** JSON SpokenOrderFacts captured at the hand-off — what the screen reads aloud. */
+  speech: string | null;
 };
 
 /**
@@ -223,12 +226,81 @@ export type AlertOrderRef = {
   code: string;
   channel: string;
   customer_name: string;
+  address?: string | null;
+  suburb?: string | null;
+  postcode?: string | null;
+  table_id?: number | null;
+  notes?: string | null;
+  subtotal_cents?: number;
+  total_cents?: number;
+  payment_status?: string;
+  payment_method?: string;
 };
+
+/**
+ * The facts of an order, read for the spoken announcement. Failures here are
+ * swallowed by the caller: an alert must never fail the order that wrote it.
+ */
+async function loadSpokenFacts(
+  db: Db,
+  order: AlertOrderRef,
+): Promise<SpokenOrderFacts> {
+  const items = await db.query<{
+    name: string;
+    variant_label: string | null;
+    qty: number;
+    spice_level: string | null;
+    notes: string | null;
+  }>(
+    `SELECT name, variant_label, qty, spice_level, notes
+       FROM order_items WHERE order_id = $1 ORDER BY id`,
+    [order.id],
+  );
+  let tableName: string | null = null;
+  if (order.table_id) {
+    const table = await db.maybeOne<{ name: string }>(
+      "SELECT name FROM dining_tables WHERE id = $1",
+      [order.table_id],
+    );
+    tableName = table?.name ?? null;
+  }
+  // A delivery announces the street and suburb; a table order names its table;
+  // a pickup has nowhere to be delivered to, so it names nothing.
+  const location =
+    order.channel === "delivery"
+      ? [order.address, order.suburb].filter(Boolean).join(", ") || null
+      : order.channel === "table"
+        ? tableName
+        : null;
+  return {
+    code: order.code,
+    channel: order.channel,
+    customerName: order.customer_name,
+    location,
+    tableName,
+    subtotalCents: Number(order.subtotal_cents ?? 0),
+    totalCents: Number(order.total_cents ?? 0),
+    paymentStatus: order.payment_status ?? "unpaid",
+    paymentMethod: order.payment_method ?? "counter",
+    items: items.map((item) => ({
+      name: item.name,
+      variantLabel: item.variant_label,
+      qty: Number(item.qty),
+      spiceLevel: item.spice_level,
+      notes: item.notes,
+    })),
+    notes: order.notes ?? null,
+  };
+}
 
 /**
  * Record that a ticket has landed on a desk. Called from the order lifecycle
  * at the exact hand-off (lib/orders.ts): created → counter, confirmed →
  * kitchen, ready → delivery / click & collect / counter-to-serve.
+ *
+ * The row carries the facts the screen reads out loud (`speech`), captured at
+ * this moment, so the announcement names the real customer, location, items
+ * and payment state without re-reading the order later.
  *
  * Failures are swallowed deliberately: an alert must never fail the order
  * that triggered it (the ticket itself is already committed and the screens
@@ -260,9 +332,16 @@ export async function recordOrderAlert(
             : eventType === "collection_ready"
               ? `${order.code} is ready for collection at the counter.`
               : `${order.code} is ready to serve to ${order.customer_name}.`;
+    let speech: string | null;
+    try {
+      speech = JSON.stringify(await loadSpokenFacts(db, order));
+    } catch (error) {
+      speech = null;
+      console.error("spoken alert facts could not be read", error);
+    }
     await db.query(
-      `INSERT INTO staff_alert_events (event_type, department, order_id, order_code, channel, customer_name, title, detail)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      `INSERT INTO staff_alert_events (event_type, department, order_id, order_code, channel, customer_name, title, detail, speech)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         eventType,
         meta.department,
@@ -272,6 +351,7 @@ export async function recordOrderAlert(
         order.customer_name,
         meta.label,
         detail,
+        speech,
       ],
     );
   } catch (error) {
@@ -304,7 +384,8 @@ export async function listAlertsSince(
   const departments = departmentsForRole(role);
   return db.query<StaffAlertEventRow>(
     `SELECT a.id, a.event_type, a.department, a.order_id, a.order_code, a.channel,
-            a.customer_name, a.title, a.detail, a.created_at, o.status AS order_status
+            a.customer_name, a.title, a.detail, a.created_at, o.status AS order_status,
+            a.speech
      FROM staff_alert_events a
      LEFT JOIN orders o ON o.id = a.order_id
      WHERE a.id > $1 AND a.department = ANY($2::text[])
@@ -328,7 +409,8 @@ export async function listLiveAlerts(
   const departments = departmentsForRole(role);
   return db.query<StaffAlertEventRow>(
     `SELECT a.id, a.event_type, a.department, a.order_id, a.order_code, a.channel,
-            a.customer_name, a.title, a.detail, a.created_at, o.status AS order_status
+            a.customer_name, a.title, a.detail, a.created_at, o.status AS order_status,
+            a.speech
      FROM staff_alert_events a
      LEFT JOIN orders o ON o.id = a.order_id
      WHERE a.department = ANY($1::text[])

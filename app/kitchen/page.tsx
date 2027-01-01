@@ -154,9 +154,17 @@ function Ticket({
           <Icon name="check" size={13} /> Bump ticket
         </OpsButton>
         <Link
+          href={`/kitchen?focus=${order.code}`}
+          className="btn btn-ghost btn-sm"
+          title="Highlight this ticket on the kitchen display"
+        >
+          Open ticket
+        </Link>
+        <Link
           href={`/order/${order.code}`}
           className="btn btn-ghost btn-sm"
           target="_blank"
+          rel="noreferrer"
         >
           Customer view
         </Link>

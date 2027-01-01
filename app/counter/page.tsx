@@ -31,8 +31,18 @@ async function itemsFor(orderId: number) {
   return getOrderItems(await getDb(), orderId);
 }
 
-export default async function CounterPage() {
+const FOCUS_STYLE = {
+  borderColor: "rgba(243,171,63,0.75)",
+  boxShadow: "0 0 0 2px rgba(243,171,63,0.22)",
+} as const;
+
+export default async function CounterPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ focus?: string }>;
+}) {
   const session = await requireRole(["admin", "manager", "counter"]);
+  const { focus } = await searchParams;
   const db = await getDb();
   const [
     pending,
@@ -162,12 +172,16 @@ export default async function CounterPage() {
                       key={order.id}
                       data-order-id={order.id}
                       className="panel"
-                      style={{
-                        borderColor:
-                          order.status === "pending_confirm"
-                            ? "rgba(243,171,63,0.28)"
-                            : undefined,
-                      }}
+                      style={
+                        order.code === focus
+                          ? FOCUS_STYLE
+                          : {
+                              borderColor:
+                                order.status === "pending_confirm"
+                                  ? "rgba(243,171,63,0.28)"
+                                  : undefined,
+                            }
+                      }
                     >
                       <div
                         style={{
@@ -327,7 +341,15 @@ export default async function CounterPage() {
             </div>
             <div className="grid grid-2">
               {paidReady.map((order) => (
-                <article key={order.id} className="panel" style={{ borderColor: "rgba(95,211,154,0.3)" }}>
+                <article
+                  key={order.id}
+                  className="panel"
+                  style={
+                    order.code === focus
+                      ? FOCUS_STYLE
+                      : { borderColor: "rgba(95,211,154,0.3)" }
+                  }
+                >
                   <div className="row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                     <div>
                       <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -375,7 +397,19 @@ export default async function CounterPage() {
             </div>
             <div className="grid grid-2">
               {[...parked, ...tableDue.filter((order) => !parked.some((held) => held.id === order.id))].map((order) => (
-                <article key={order.id} className="panel" style={{ borderColor: order.parked ? "rgba(243,171,63,0.3)" : undefined }}>
+                <article
+                  key={order.id}
+                  className="panel"
+                  style={
+                    order.code === focus
+                      ? FOCUS_STYLE
+                      : {
+                          borderColor: order.parked
+                            ? "rgba(243,171,63,0.3)"
+                            : undefined,
+                        }
+                  }
+                >
                   <div className="row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                     <div>
                       <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -567,7 +601,11 @@ export default async function CounterPage() {
                 ready.map(async (order) => {
                   const items = await itemsFor(order.id);
                   return (
-                    <article key={order.id} className="panel">
+                    <article
+                      key={order.id}
+                      className="panel"
+                      style={order.code === focus ? FOCUS_STYLE : undefined}
+                    >
                       <div
                         style={{
                           display: "flex",
