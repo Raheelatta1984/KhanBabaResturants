@@ -125,5 +125,15 @@ export const RELEASE_NOTES: BundledReleaseNote[] = [
       "category": "portal",
       "version": "3.10.0"
     }
+  },
+  {
+    "prNumber": 34,
+    "note": {
+      "title": "Order alerts remind the room once a minute, not every five seconds",
+      "summary": "A new order still sounds the moment it lands, but the reminder now waits a full minute — then repeats every minute for as long as the counter, kitchen or delivery desk has not accepted, opened or acknowledged it. A reminder missed at an empty screen simply comes round again.",
+      "body": "The spoken order and the sound fire together on the first reminder, one alert at a time and in turn when several orders are waiting, so three orders are three clear reminders rather than a chorus. Opening the order, or tapping Acknowledge, stops it on that screen; accepting the order stops it everywhere on its own. Dismissing the banner still leaves the order ringing, because it has not been dealt with. Nothing changes in Master alert setup — the sound, volume, repeats and 'Read the order out loud' are the same choices; only the gap between reminders is now one minute.",
+      "category": "improvement",
+      "version": "3.10.1"
+    }
   }
 ];

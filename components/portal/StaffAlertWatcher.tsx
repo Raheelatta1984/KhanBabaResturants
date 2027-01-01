@@ -68,17 +68,47 @@ type Banner = {
   paymentTone: "paid" | "due" | "refunded";
 };
 
-/** An alert the screen is still sounding, with the sound it should play. */
+/** An alert the screen is still reminding about, with the sound it should play. */
 type Ringing = AlertFeedItem & {
   prefs: AlertPrefs | null;
   /** What to say out loud for this alert (role-aware, resolved once). */
   line: string | null;
   /** The banner the staff member dismissed for this alert, if any. */
   bannerDismissed?: boolean;
+  /** When it last sounded or was spoken (ms). Drives the one-minute cadence. */
+  lastHeardAt?: number;
 };
 
-/** The pause between rings. The order keeps sounding until somebody acts. */
-const REPEAT_MS = 5000;
+/**
+ * One reminder per minute, not one per alert: several orders waiting on the
+ * same desk are reminded one after the other rather than four voices at once.
+ * The one heard longest ago goes first — that is what makes it take turns
+ * instead of always picking the first order in the list and starving the rest.
+ * Returns null while every waiting alert is still inside its own minute.
+ */
+function takeDueReminder(
+  ringing: Iterable<Ringing>,
+  now: number,
+  intervalMs: number,
+): Ringing | null {
+  let oldest: Ringing | null = null;
+  for (const alert of ringing) {
+    if (!alert.prefs) continue;
+    const heard = alert.lastHeardAt ?? 0;
+    if (heard + intervalMs > now) continue; // this one is not due yet
+    if (!oldest || heard < (oldest.lastHeardAt ?? 0)) oldest = alert;
+  }
+  return oldest;
+}
+
+/**
+ * How long a quiet reminder waits. The alert itself sounds the moment the order
+ * lands; if nobody has opened or acknowledged it, the screen reminds them again
+ * once a minute — every minute, for as long as the order is still waiting on
+ * this desk. (Not a five-second loop: an unanswered beep every few seconds was
+ * ignored in the room, and the reminder is also read out in full.)
+ */
+const REMIND_MS = 60_000;
 /** Opened/acknowledged alert ids, remembered so a refresh does not ring again. */
 const ACK_KEY = "kb-staff-alert-acked";
 const ACK_LIMIT = 300;
@@ -168,11 +198,14 @@ export function focusHrefFor(role: Role, orderCode: string | null, fallback: str
  *      money is already paid, and
  *   4. refreshes the page so the ticket itself appears immediately.
  *
- * While an alert's order is still waiting on this desk (the server's `live`
- * set) it sounds again every five seconds. Opening or dismissing acknowledges
- * it here; accepting the order makes the server drop it from `live`, stopping
- * it everywhere on its own. The "Open order" button opens THIS desk's screen
- * with the ticket highlighted — never the customer's tracking page.
+ * It sounds once, then REMINDS the room every minute — not every few seconds —
+ * for as long as the order is still waiting on this desk (the server's `live`
+ * set). A reminder that lands while nobody is at the screen is fine; it just
+ * means the next minute's reminder comes round again, in full words. Opening or
+ * acknowledging stops it here; accepting the order makes the server drop it
+ * from `live`, stopping it everywhere on its own. The "Open order" button opens
+ * THIS desk's screen with the ticket highlighted — never the customer's
+ * tracking page.
  *
  * The first poll only takes a baseline for NEW alerts, so opening the counter
  * mid-service does not replay the day as banners — but genuinely pending
@@ -357,10 +390,13 @@ export function StaffAlertWatcher({
               });
             }
           }
+          // It has just sounded (or been shown) in this poll: the first quiet
+          // reminder is a minute from now, not a moment later.
           ringing.set(alert.id, {
             ...alert,
             prefs,
             line: facts ? speakStaffAlert(alert.event_type, facts, staffName) : null,
+            lastHeardAt: Date.now(),
           });
         }
 
@@ -380,6 +416,7 @@ export function StaffAlertWatcher({
               ...alert,
               prefs: current?.prefs[alert.event_type] ?? null,
               line: facts ? speakStaffAlert(alert.event_type, facts, staffName) : null,
+              lastHeardAt: Date.now(),
             });
           }
         }
@@ -413,35 +450,26 @@ export function StaffAlertWatcher({
     };
     document.addEventListener("visibilitychange", onVisible);
 
-    // The repeat: every five seconds, sound (and, if enabled, say) each event
-    // type that still has an order waiting on this desk. It stops on its own
-    // when the order is acted on (the server drops it from `live`) or when the
-    // screen is acknowledged.
+    // The reminder: every minute, remind the room about an order that is still
+    // waiting on this desk. One alert at a time (round-robin, so three waiting
+    // orders are three reminders rather than a chorus), and each one only once
+    // its own minute is up. Nothing to do if the alert was opened, dismissed-
+    // and-acknowledged, or the order moved on — the poll above has already
+    // pruned those out of the ringing map.
     const repeat = window.setInterval(() => {
       const current = prefsRef.current;
       if (!current) return;
-      const played = new Set<AlertEventType>();
-      const spoken = new Set<AlertEventType>();
-      for (const alert of ringingRef.current.values()) {
-        const prefs = alert.prefs;
-        if (!prefs || !current.masterEnabled || !prefs.enabled) continue;
-        if (!played.has(alert.event_type) && prefsMakeSound(prefs, current.masterEnabled)) {
-          played.add(alert.event_type);
-          playAlertSound(prefs);
-        }
-        if (
-          prefs.speak &&
-          !spoken.has(alert.event_type) &&
-          alert.line &&
-          alertSpeechSupported()
-        ) {
-          spoken.add(alert.event_type);
-          speakAlert(alert.line, { volume: prefs.volume });
-        }
+      const now = Date.now();
+      const due = takeDueReminder(ringingRef.current.values(), now, REMIND_MS);
+      if (!due) return;
+      const prefs = due.prefs;
+      if (!prefs || !current.masterEnabled || !prefs.enabled) return;
+      if (prefsMakeSound(prefs, current.masterEnabled)) playAlertSound(prefs);
+      if (prefs.speak && due.line && alertSpeechSupported()) {
+        speakAlert(due.line, { volume: prefs.volume });
       }
-      // An alert the order has moved past must not keep talking: the live set
-      // is refreshed by the poll above, which has already pruned this map.
-    }, REPEAT_MS);
+      due.lastHeardAt = now;
+    }, REMIND_MS);
 
     return () => {
       cancelled = true;
@@ -524,8 +552,8 @@ export function StaffAlertWatcher({
             </b>
             <small>
               {needsSpeech
-                ? "New orders are read out loud — customer, location, items and whether the money is already paid — every 5 seconds until they are accepted or opened."
-                : "New orders keep sounding here every 5 seconds until they are accepted or opened."}{" "}
+                ? "New orders are read out loud — customer, location, items and whether the money is already paid — and reminded every minute until they are accepted or opened."
+                : "New orders keep sounding here, and are reminded every minute, until they are accepted or opened."}{" "}
               Set by your administrator.
             </small>
           </span>
