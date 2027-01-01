@@ -395,9 +395,10 @@ export default async function KitchenPage({
                 <Icon name="flame" size={16} /> In production now
               </h3>
               <span className="tiny muted">
-                Every dish the chief starts on a ticket lands here by itself, and
-                closes itself when the item is marked done. Materials are drawn
-                from stock as it opens.
+                One batch per ticket: the first item the chief starts opens it,
+                every other item of the same order joins the same batch, and it
+                closes itself when the ticket's last dish is done. Materials are
+                drawn from stock as each dish starts.
               </span>
             </div>
             <span className="badge badge-amber">{runs.length} open</span>
@@ -411,8 +412,8 @@ export default async function KitchenPage({
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>Run</th>
-                    <th>Dish / recipe</th>
+                    <th>Batch</th>
+                    <th>Dishes on the ticket</th>
                     <th>For</th>
                     <th>Qty</th>
                     <th>Started</th>
@@ -420,37 +421,75 @@ export default async function KitchenPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {runs.map((run) => (
-                    <tr key={run.id}>
-                      <td>
-                        <b className="small">{run.ref}</b>
-                        <div className="tiny muted">
-                          {run.kind === "dish" ? "Dish" : "Prep run"}
-                        </div>
-                      </td>
-                      <td className="small">
-                        {run.item_name ?? run.recipe_name}
-                        {run.item_name && run.item_name !== run.recipe_name ? (
-                          <div className="tiny muted">{run.recipe_name}</div>
-                        ) : null}
-                      </td>
-                      <td className="tiny">
-                        {run.order_code ? (
-                          <Link
-                            href={`/kitchen?focus=${run.order_code}`}
-                            style={{ color: "var(--accent)" }}
-                          >
-                            {run.order_code}
-                          </Link>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                      <td className="tiny">{run.planned_qty}</td>
-                      <td className="tiny">{minutesSince(run.started_at)} min ago</td>
-                      <td className="tiny">{money(run.total_cost_cents)}</td>
-                    </tr>
-                  ))}
+                  {runs.map((run) => {
+                    const portions = run.items.reduce(
+                      (sum, dish) => sum + Number(dish.qty),
+                      0,
+                    );
+                    return (
+                      <tr key={run.id}>
+                        <td>
+                          <b className="small">{run.ref}</b>
+                          <div className="tiny muted">
+                            {run.kind === "dish" ? "Ticket batch" : "Prep run"}
+                          </div>
+                        </td>
+                        <td className="small">
+                          {run.items.length > 0 ? (
+                            <div style={{ display: "grid", gap: 3 }}>
+                              {run.items.map((dish) => (
+                                <div
+                                  key={dish.id}
+                                  style={{
+                                    display: "flex",
+                                    gap: 6,
+                                    alignItems: "center",
+                                  }}
+                                >
+                                  <span className="qty">{dish.qty}×</span>
+                                  <span>{dish.item_name}</span>
+                                  {dish.status === "ready" ? (
+                                    <span
+                                      className="badge badge-green"
+                                      style={{ padding: "1px 6px" }}
+                                    >
+                                      plated
+                                    </span>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <>
+                              {run.item_name ?? run.recipe_name}
+                              {run.item_name && run.item_name !== run.recipe_name ? (
+                                <div className="tiny muted">{run.recipe_name}</div>
+                              ) : null}
+                            </>
+                          )}
+                        </td>
+                        <td className="tiny">
+                          {run.order_code ? (
+                            <Link
+                              href={`/kitchen?focus=${run.order_code}`}
+                              style={{ color: "var(--accent)" }}
+                            >
+                              {run.order_code}
+                            </Link>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td className="tiny">
+                          {run.items.length > 1
+                            ? `${portions} · ${run.items.length} dish(es)`
+                            : run.planned_qty}
+                        </td>
+                        <td className="tiny">{minutesSince(run.started_at)} min ago</td>
+                        <td className="tiny">{money(run.total_cost_cents)}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -1151,6 +1151,122 @@ async function main() {
     posted.length,
   );
 
+  // One batch per ticket: the second item of the same order joins the batch the
+  // first item opened — a new run is NOT created for it.
+  const karahiItem = await db.maybeOne<{ id: number; name: string }>(
+    "SELECT id, name FROM menu_items WHERE slug = 'chicken-karahi'",
+  );
+  const karahiVariant = await db.one<{ id: number }>(
+    "SELECT id FROM item_variants WHERE item_id = $1 ORDER BY id LIMIT 1",
+    [karahiItem!.id],
+  );
+  const karahiRecipe = await db.one<{ id: number }>(
+    "SELECT id FROM recipes WHERE menu_item_id = $1 AND active LIMIT 1",
+    [karahiItem!.id],
+  );
+  const karahiCost = await getRecipeCost(db, karahiRecipe.id);
+  const duoOrder = await createOrder(db, {
+    channel: "pickup",
+    customerName: "Ticket Batch Flow",
+    phone: "0400111555",
+    paymentMethod: "counter",
+    items: [
+      { itemId: biryaniItem!.id, variantId: biryaniVariant.id, qty: 2, spiceLevel: "medium", notes: "" },
+      { itemId: karahiItem!.id, variantId: karahiVariant.id, qty: 1, spiceLevel: "hot", notes: "" },
+    ],
+  });
+  const duoRow = duoOrder.order;
+  await confirmOrder(db, duoRow.id, "Counter");
+  const duoItems = await db.query<{ id: number; name: string; qty: number; item_id: number }>(
+    "SELECT id, name, qty, item_id FROM order_items WHERE order_id = $1 ORDER BY id",
+    [duoRow.id],
+  );
+  await setItemPrepState(db, duoRow.id, duoItems[0].id, "preparing", "Chef Bilal");
+  const duoRunsFirst = await dishBatchesForOrder(db, duoRow.id);
+  check(
+    "the first item started on a ticket opens the ticket's batch",
+    duoRunsFirst.length === 1 && duoRunsFirst[0].status === "in_progress",
+    duoRunsFirst.map((run) => run.ref),
+  );
+  const duoBatchId = duoRunsFirst[0].id;
+  await setItemPrepState(db, duoRow.id, duoItems[1].id, "preparing", "Chef Bilal");
+  const duoRuns = await dishBatchesForOrder(db, duoRow.id);
+  check(
+    "starting another item of the same order adds it under the SAME batch",
+    duoRuns.length === 1 &&
+      duoRuns[0].id === duoBatchId &&
+      duoRuns[0].items.length === 2 &&
+      duoRuns[0].items.every((dish) => dish.status === "preparing"),
+    duoRuns.map((run) => [run.id, run.items.map((dish) => dish.item_name)]),
+  );
+  check(
+    "the batch's planned quantity grew with the dish that joined it",
+    Number(duoRuns[0].planned_qty) === 3,
+    duoRuns[0].planned_qty,
+  );
+  const karahiMat = await db.maybeOne<{ id: number }>(
+    "SELECT id FROM materials WHERE name = 'Green chilli'",
+  );
+  const joinedMovement = await db.maybeOne<{ delta: number; batch_id: number }>(
+    "SELECT delta, batch_id FROM material_movements WHERE order_id = $1 AND material_id = $2",
+    [duoRow.id, karahiMat!.id],
+  );
+  check(
+    "the joined dish drew its own recipe's materials into the same batch",
+    Boolean(joinedMovement) &&
+      Number(joinedMovement!.delta) < 0 &&
+      joinedMovement!.batch_id === duoBatchId,
+    joinedMovement,
+  );
+  const duoBatch = await getBatch(db, duoBatchId);
+  // Expected exactly the way the draw costs it: per recipe line, at the scaled qty.
+  const expectedDuoCost =
+    biryaniCost.lines.reduce(
+      (sum, line) =>
+        sum +
+        Math.round(
+          line.unit_cost_cents *
+            Number(((line.qty * 2) / (biryaniCost.recipe.output_qty || 1)).toFixed(4)),
+        ),
+      0,
+    ) +
+    karahiCost.lines.reduce(
+      (sum, line) =>
+        sum +
+        Math.round(
+          line.unit_cost_cents *
+            Number(((line.qty * 1) / (karahiCost.recipe.output_qty || 1)).toFixed(4)),
+        ),
+      0,
+    );
+  check(
+    "the batch's cost covers every dish started on the ticket",
+    Math.abs(Number(duoBatch!.total_cost_cents) - expectedDuoCost) < 2,
+    [duoBatch?.total_cost_cents, expectedDuoCost],
+  );
+  const duoOpenRuns = await openProductionRuns(db);
+  const duoRun = duoOpenRuns.find((run) => run.id === duoBatchId);
+  check(
+    "the production section shows the ticket's batch with both dishes under it",
+    Boolean(duoRun) && duoRun!.items.length === 2,
+    duoRun?.items.map((dish) => dish.item_name),
+  );
+  await setItemPrepState(db, duoRow.id, duoItems[0].id, "ready", "Chef Bilal");
+  const afterFirstDone = await getBatch(db, duoBatchId);
+  check(
+    "plating the first dish leaves the batch open while the second cooks",
+    afterFirstDone?.status === "in_progress" &&
+      afterFirstDone.items.find((dish) => dish.order_item_id === duoItems[0].id)?.status === "ready",
+    [afterFirstDone?.status, afterFirstDone?.items.map((dish) => dish.status)],
+  );
+  await setItemPrepState(db, duoRow.id, duoItems[1].id, "ready", "Chef Bilal");
+  const afterBothDone = await getBatch(db, duoBatchId);
+  check(
+    "the ticket's batch completes itself when its last dish is plated",
+    afterBothDone?.status === "completed" && Boolean(afterBothDone?.completed_at),
+    afterBothDone?.status,
+  );
+
   // Bumping the ticket closes anything the kitchen did not tick off.
   const bumpOrder = await createOrder(db, {
     channel: "delivery",
@@ -4673,26 +4789,32 @@ async function main() {
   check("both log tables have row level security on", rls.length === 2 && rls.every((row) => row.relrowsecurity === true), rls);
   check("…and the application, as owner, still reads and writes them", (await countActions()) > 0);
 
-  section("Music requests play — YouTube in a small window, Spotify inside the app");
-  const videoPlayer = read("components/MusicPlayer.tsx");
+  section("Music is a room thing — the online website carries none of it");
+  const siteChrome = read("components/SiteChrome.tsx");
+  const siteHeader = read("components/SiteHeader.tsx");
   check(
-    "the customer dock shows a small video window for a YouTube track, not a hidden frame",
-    /music-video/.test(videoPlayer) &&
-      /www\.youtube\.com\/embed\//.test(videoPlayer) &&
-      !/width: 1, height: 1/.test(videoPlayer),
+    "the customer website mounts no music player",
+    !/MusicPlayer/.test(siteChrome) && !nodeFs.existsSync(nodePath.join(process.cwd(), "components/MusicPlayer.tsx")),
   );
   check(
-    "…and it drives the real IFrame API so the ad can be seen and skipped",
-    /iframe_api/.test(videoPlayer) &&
-      /player-state|getPlayerState|getCurrentTime/.test(videoPlayer) &&
-      /seekTo/.test(videoPlayer),
+    "…and offers no music link in its navigation",
+    !/\"\/music\"/.test(siteHeader),
   );
   check(
-    "…with the ad-skip rule written down: a stalled clock while playing is an ad",
-    /stalled/.test(videoPlayer) && /Ad skipped/.test(videoPlayer),
+    "the public music page is gone from the online site",
+    !nodeFs.existsSync(nodePath.join(process.cwd(), "app/music/page.tsx")),
   );
   check(
-    "the staff console plays the room too — a YouTube video window and an embedded player",
+    "…and so is the guest song-request path",
+    !nodeFs.existsSync(nodePath.join(process.cwd(), "app/api/music/request/route.ts")),
+  );
+  check(
+    "the site keeps its Lahore palette without the player, from the house setting",
+    /\/api\/music\/now/.test(read("components/CulturalTheme.tsx")) &&
+      /dataset\.theme/.test(read("components/CulturalTheme.tsx")),
+  );
+  check(
+    "the staff console plays the room — a YouTube video window and an embedded player",
     /music-video|youtube\.com\/embed/.test(read("components/portal/VenuePlayer.tsx")) &&
       /music-embed|musicEmbedUrl/.test(read("components/portal/VenuePlayer.tsx")),
   );
@@ -4738,9 +4860,8 @@ async function main() {
       links.musicEmbedAllowed("https://www.youtube.com/embed/x") === true,
   );
   check(
-    "the dock falls back to asking the guest to press play when a link cannot be embedded",
-    /cannot be embedded/i.test(read("components/MusicPlayer.tsx")) ||
-      /cannot be embedded/i.test(read("components/portal/VenuePlayer.tsx")),
+    "the room's player falls back to asking staff to press play when a link cannot be embedded",
+    /cannot be embedded/i.test(read("components/portal/VenuePlayer.tsx")),
   );
 
 

@@ -15,6 +15,25 @@ export function CulturalTheme({ children, name }: { children: ReactNode; name: s
     const timer = window.setInterval(() => setDate(new Date()), 60_000);
     return () => window.clearInterval(timer);
   }, []);
+  // The deep-green Lahore palette is a house setting (Admin → Music system),
+  // not part of the music experience: one quiet read at mount keeps the look of
+  // the site without putting the room's music on a customer's screen. Music
+  // itself plays in the room — the guests hear it and see it on the display TV.
+  useEffect(() => {
+    let alive = true;
+    fetch("/api/music/now", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: { theme?: string } | null) => {
+        if (!alive || !data?.theme || data.theme === "default") return;
+        document.documentElement.dataset.theme = data.theme;
+      })
+      .catch(() => {
+        /* the palette is cosmetic — the site works without it */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
   const automatic = date ? automaticTheme(date) : { theme: "royal" as ThemeId, occasion: "Royal lounge" };
   const theme = choice === "auto" ? automatic.theme : choice;
   return <div className="cultural-site" data-cultural-theme={theme} style={{ "--cultural-image": `url('${THEMES[theme].image}')` } as React.CSSProperties}>

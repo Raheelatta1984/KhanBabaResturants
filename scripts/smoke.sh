@@ -29,12 +29,17 @@ for path in / /menu /menu/chicken-biryani /chat /api/chat/suggestions /whats-new
             /order/KB-DEMO07 /track /login /login?mode=signup /t/demo-kb-demo01-token \
             /api/orders/KB-DEMO01 /api/orders/KB-DEMO07 /community \
             /community/demo-community-offer /community/demo-community-claimed \
-            /driver/apply /api/community/offers /music /pay/demo-pay-kb-demo10 \
+            /driver/apply /api/community/offers /pay/demo-pay-kb-demo10 \
             /feedback/demo-feedback-kb-demo08 /api/music/now \
             "/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=&hub.challenge=smoke" \
             /sitemap.xml /robots.txt /staff/login /api/health; do
   check "$path"
 done
+
+# Music is a room thing: the guest website carries no music page or player, so
+# /music is a 404 for online customers — only /api/music/now (the display TV's
+# feed) stays public.
+EXPECT=404 check "/music"
 
 echo "Unknown tracking token is a 404, not a crash"
 EXPECT=404 check "/t/definitely-not-a-real-token"
@@ -318,19 +323,17 @@ for action in pause resume replay next; do
     -H 'content-type: application/json' -d "{\"action\":\"$action\"}")
   if [ "$code" = "200" ]; then echo "  ok   200 music $action"; else echo "  FAIL $code music $action"; fail=1; fi
 done
-if curl -s -X POST "$BASE/api/music/request" -H 'content-type: application/json' \
-   -d '{"customerName":"Smoke Guest","title":"No link","url":"nope"}' | grep -q 'link to the song is required'; then
-  echo "  ok   a guest song request needs a URL"
-else
-  echo "  FAIL song request without a URL was accepted"
-  fail=1
-fi
-REQUEST_JSON=$(curl -s -X POST "$BASE/api/music/request" -H 'content-type: application/json' \
+# Music is a room thing: guests hear it in the restaurant and follow it on the
+# display TV. The website carries no music page and no song-request path for
+# online customers, so both guest surfaces are gone — only the staff API and the
+# display feed remain.
+REQUEST_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/music/request" \
+  -H 'content-type: application/json' \
   -d '{"customerName":"Smoke Guest","title":"Smoke request","url":"https://example.com/song.mp3","tableCode":"T04"}')
-if printf '%s' "$REQUEST_JSON" | grep -q '"ok":true'; then
-  echo "  ok   a guest song request lands pending for staff"
+if [ "$REQUEST_CODE" = "404" ]; then
+  echo "  ok   the online website takes no song requests (the room plays; requests happen at the counter)"
 else
-  echo "  FAIL guest song request: $REQUEST_JSON"
+  echo "  FAIL $REQUEST_CODE guest song request should be gone with the guest music page"
   fail=1
 fi
 
@@ -463,16 +466,32 @@ for phrase in "Whalan 2770" "7-day content calendar" "which WhatsApp token works
     fail=1
   fi
 done
-# The newest note must be the first one on the page: two notes published by the
-# same boot used to tie on their timestamp and come out in the wrong order.
-FIRST_NOTE=$(printf '%s' "$WN" | grep -oE "Changes now reach the screen|A log that tells you what to do|which WhatsApp token works" | head -1)
-if [ "$FIRST_NOTE" = "Changes now reach the screen" ]; then
+# The newest release must be first on the feed, and the homepage must show the
+# recent releases. The titles come from the bundled notes, so this survives a
+# release instead of rotting when a new note title retires an old phrase — a
+# hard-coded phrase list here is what silently killed CI after PR 35 (grep
+# found nothing, pipefail aborted the script with no FAIL printed).
+read -r NEWEST_TITLE SECOND_TITLE <<TITLES
+$(node -e '
+  const fs = require("fs");
+  const files = fs.readdirSync("whats-new").filter((n) => /^pr-\d+\.json$/.test(n));
+  const notes = files
+    .map((f) => ({ pr: Number(f.match(/\d+/)[0]), ...JSON.parse(fs.readFileSync(`whats-new/${f}`, "utf8")) }))
+    .sort((a, b) => a.pr - b.pr);
+  const newest = notes[notes.length - 1];
+  const second = notes[notes.length - 2] ?? newest;
+  process.stdout.write(`${newest.title}\n${second.title}`);
+')
+TITLES
+NEWEST_AT=$(printf '%s' "$WN" | { grep -boF "$NEWEST_TITLE" || true; } | head -1 | cut -d: -f1)
+SECOND_AT=$(printf '%s' "$WN" | { grep -boF "$SECOND_TITLE" || true; } | head -1 | cut -d: -f1)
+if [ -n "$NEWEST_AT" ] && [ -n "$SECOND_AT" ] && [ "$NEWEST_AT" -lt "$SECOND_AT" ]; then
   echo "  ok   the newest release is listed first"
 else
-  echo "  FAIL the first release listed is: $FIRST_NOTE"
+  echo "  FAIL the newest release („$NEWEST_TITLE“) is not ahead of („$SECOND_TITLE“) on the feed"
   fail=1
 fi
-HOME_NEW=$(curl -s "$BASE/" | grep -oE "New orders now ring at the right desk|Customer chat and counter handoff|Cultural themes and a new menu guide|Changes now reach the screen" | head -2 | wc -l)
+HOME_NEW=$(curl -s "$BASE/" | { grep -oF "$NEWEST_TITLE" || true; } | head -1 | wc -l)
 if [ "$HOME_NEW" -ge 1 ]; then
   echo "  ok   the homepage shows recent releases"
 else

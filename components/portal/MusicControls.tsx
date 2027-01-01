@@ -21,9 +21,10 @@ type Option = { id: number; name: string; kind: string };
 
 /**
  * The counter's live controls. Every press writes to the shared player row, so
- * the admin console, the customer site and the in-room screen all change
- * together. This component also previews the sound on the staff device — muted
- * until the staff member opts in, because a till does not need to make noise.
+ * the admin console and the in-room screen change together, and the dine-in
+ * floor hears the same thing. This component also previews the sound on the
+ * staff device — muted until the staff member opts in, because a till does not
+ * need to make noise.
  */
 export function MusicControls({ initial, collections }: { initial: Now; collections: Option[] }) {
   const [now, setNow] = useState<Now>(initial);

@@ -312,9 +312,6 @@ export default async function AdminWhatsAppPage() {
             >
               <Icon name="shield" size={13} /> Check connection
             </OpsButton>
-            <Link href="/music" className="btn btn-ghost btn-sm">
-              <Icon name="eye" size={13} /> Guest site
-            </Link>
           </div>
 
           <div className="notice" style={{ marginTop: 14 }}>

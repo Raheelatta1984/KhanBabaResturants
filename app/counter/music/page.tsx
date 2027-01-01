@@ -29,15 +29,12 @@ export default async function CounterMusicPage() {
             <h1>Music</h1>
             <p>
               The room’s Lahore soundtrack and every guest request. Stop, resume, replay or change
-              the collection — the customer website and the in-room screen follow this player.
+              the collection — the dine-in floor hears this player and the display TV follows it.
             </p>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <Link href="/counter" className="btn btn-outline btn-sm">
               <Icon name="arrow" size={14} /> Back to counter
-            </Link>
-            <Link href="/music" className="btn btn-ghost btn-sm">
-              <Icon name="eye" size={14} /> Guest view
             </Link>
           </div>
         </div>
