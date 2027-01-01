@@ -47,6 +47,7 @@ export default async function AdminProductionPage() {
         started_at: string;
         completed_at: string | null;
         created_by: string | null;
+        kind: string;
       }>(
         `SELECT b.*, r.name AS recipe_name, r.output_unit FROM production_batches b
        JOIN recipes r ON r.id = b.recipe_id ORDER BY b.id DESC LIMIT 10`,
@@ -70,6 +71,20 @@ export default async function AdminProductionPage() {
         "SELECT id, name FROM menu_items WHERE published ORDER BY name",
       ),
     ]);
+  // The dishes cooking under each ticket's batch — one batch per order, every
+  // started item of the order listed under it.
+  const batchItems = batches.length
+    ? await db.query<{ id: number; batch_id: number; item_name: string; qty: number }>(
+        "SELECT id, batch_id, item_name, qty FROM production_batch_items WHERE batch_id = ANY($1::int[]) ORDER BY id",
+        [batches.map((batch) => batch.id)],
+      )
+    : [];
+  const dishesByBatch = new Map<number, { item_name: string; qty: number }[]>();
+  for (const item of batchItems) {
+    const list = dishesByBatch.get(item.batch_id) ?? [];
+    list.push({ item_name: item.item_name, qty: item.qty });
+    dishesByBatch.set(item.batch_id, list);
+  }
   const recipeCosts = new Map(
     await Promise.all(
       recipes.map(
@@ -258,41 +273,58 @@ export default async function AdminProductionPage() {
                 </tr>
               </thead>
               <tbody>
-                {batches.map((batch) => (
-                  <tr key={batch.id}>
-                    <td>
-                      <b>{batch.ref}</b>
-                      <div className="tiny muted">
-                        {formatDateTime(batch.started_at)}
-                      </div>
-                    </td>
-                    <td className="tiny">{batch.recipe_name}</td>
-                    <td className="tiny">
-                      {batch.planned_qty} {batch.output_unit}
-                    </td>
-                    <td>{money(batch.total_cost_cents)}</td>
-                    <td>
-                      <span
-                        className={`badge ${batch.status === "completed" ? "badge-green" : batch.status === "cancelled" ? "badge-muted" : "badge-amber"}`}
-                      >
-                        {batch.status}
-                      </span>
-                    </td>
-                    <td>
-                      {batch.status === "in_progress" ? (
-                        <OpsButton
-                          endpoint="/api/ops/production"
-                          payload={{ action: "complete", batchId: batch.id }}
-                          className="btn btn-green btn-sm"
-                          confirmMessage="Post material costs and close this batch?"
-                          successMessage="Costs posted"
+                {batches.map((batch) => {
+                  const dishes = dishesByBatch.get(batch.id) ?? [];
+                  const ticketBatch = batch.kind === "dish";
+                  return (
+                    <tr key={batch.id}>
+                      <td>
+                        <b>{batch.ref}</b>
+                        <div className="tiny muted">
+                          {ticketBatch ? "Ticket batch" : formatDateTime(batch.started_at)}
+                        </div>
+                      </td>
+                      <td className="tiny">
+                        {batch.recipe_name}
+                        {dishes.length > 0 ? (
+                          <div className="tiny muted">
+                            {dishes
+                              .map((dish) => `${dish.qty}× ${dish.item_name}`)
+                              .join(" · ")}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="tiny">
+                        {batch.planned_qty} {batch.output_unit}
+                      </td>
+                      <td>{money(batch.total_cost_cents)}</td>
+                      <td>
+                        <span
+                          className={`badge ${batch.status === "completed" ? "badge-green" : batch.status === "cancelled" ? "badge-muted" : "badge-amber"}`}
                         >
-                          Complete
-                        </OpsButton>
-                      ) : null}
-                    </td>
-                  </tr>
-                ))}
+                          {batch.status}
+                        </span>
+                      </td>
+                      <td>
+                        {batch.status === "in_progress" ? (
+                          <OpsButton
+                            endpoint="/api/ops/production"
+                            payload={{ action: "complete", batchId: batch.id }}
+                            className="btn btn-green btn-sm"
+                            confirmMessage={
+                              ticketBatch
+                                ? "Close this ticket batch? Its dishes were costed as each one started."
+                                : "Post material costs and close this batch?"
+                            }
+                            successMessage="Costs posted"
+                          >
+                            Complete
+                          </OpsButton>
+                        ) : null}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

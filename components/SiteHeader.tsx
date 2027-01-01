@@ -12,7 +12,6 @@ const LINKS = [
   { href: "/menu-guide", label: "Menu guide" },
   { href: "/chat", label: "Chat" },
   { href: "/track", label: "Track order" },
-  { href: "/music", label: "Music" },
   { href: "/whats-new", label: "What's new" },
   { href: "/#story", label: "Our story" },
   { href: "/#visit", label: "Find us" },

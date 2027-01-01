@@ -26,16 +26,13 @@ export default async function AdminMusicPage() {
           <h1>Music system</h1>
           <p>
             Load music, religious recitations and collections, schedule them by day and time, and
-            control the shared player. Guests can request a song with a link; the counter approves it
-            and may charge nothing or adjust the amount.
+            control the shared player. The room’s music is for the dine-in floor only — guests hear
+            it in the room and follow it on the display TV; it is never on the online ordering site.
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <Link href="/counter/music" className="btn btn-outline btn-sm">
             <Icon name="play" size={14} /> Counter music desk
-          </Link>
-          <Link href="/music" className="btn btn-ghost btn-sm">
-            <Icon name="eye" size={14} /> Guest view
           </Link>
         </div>
       </div>

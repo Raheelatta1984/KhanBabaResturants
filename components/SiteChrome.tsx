@@ -5,7 +5,6 @@ import type { ReactNode } from "react";
 import type { CustomerSession } from "@/lib/auth/customer";
 import { SiteHeader } from "./SiteHeader";
 import { SiteFooter } from "./SiteFooter";
-import { MusicPlayer } from "./MusicPlayer";
 import { CulturalTheme } from "./CulturalTheme";
 
 const PORTAL_PREFIXES = ["/staff", "/admin", "/counter", "/kitchen", "/delivery"];
@@ -33,7 +32,6 @@ export function SiteChrome({
       <SiteHeader customer={customer} />
       <main id="main">{children}</main>
       <SiteFooter restaurant={restaurant} build={build} />
-      <MusicPlayer />
     </CulturalTheme>
   );
 }

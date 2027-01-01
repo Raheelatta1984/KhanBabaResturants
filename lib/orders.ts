@@ -1006,7 +1006,14 @@ export async function markOrderReady(
     [orderId],
   );
   // …and its production run is closed with it, so the production list never
-  // shows a dish that has already left the pass.
+  // shows a dish that has already left the pass. The ticket's lines go out
+  // with the batch: one batch per ticket, closed whole by the bump.
+  await db.query(
+    `UPDATE production_batch_items SET status = 'ready', completed_at = now()
+      WHERE status = 'preparing'
+        AND batch_id IN (SELECT id FROM production_batches WHERE order_id = $1 AND kind = 'dish')`,
+    [orderId],
+  );
   await db.query(
     `UPDATE production_batches
         SET status = 'completed', completed_at = now(), notes = COALESCE(notes, $2)

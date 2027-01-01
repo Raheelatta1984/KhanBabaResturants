@@ -4,7 +4,6 @@ import { getDb } from "@/lib/db";
 import { orderStats } from "@/lib/orders";
 import { catalogStats } from "@/lib/whatsapp/catalog";
 import { feedbackStats } from "@/lib/feedback";
-import { getNowPlaying } from "@/lib/music";
 import { money } from "@/lib/money";
 import { ADMIN_NAV } from "@/lib/nav";
 import { ensureFreshAudit, logSummary } from "@/lib/ops/log";
@@ -35,11 +34,10 @@ export default async function AdminHubPage() {
   const session = await requireRole(["admin", "manager"]);
   const db = await getDb();
   await ensureFreshAudit(db);
-  const [stats, catalog, feedback, now, findings] = await Promise.all([
+  const [stats, catalog, feedback, findings] = await Promise.all([
     orderStats(db),
     catalogStats(db),
     feedbackStats(db),
-    getNowPlaying(db),
     logSummary(db),
   ]);
   const [whatsappOrders, pendingRequests, tablesDue] = await Promise.all([
@@ -67,7 +65,6 @@ export default async function AdminHubPage() {
     "/admin/menu": badge(catalog.errors > 0, `${catalog.errors} sync error(s)`),
     "/admin/feedback": badge(feedback.drafts > 0, `${feedback.drafts} draft(s)`),
     "/admin/music": badge(pendingRequests.c > 0, `${pendingRequests.c} request(s)`),
-    "/music": badge(now.isReligious, "recitation live"),
     "/admin/whats-new": { label: buildLabel(), status: "completed" },
   };
 

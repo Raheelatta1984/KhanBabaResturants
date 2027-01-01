@@ -62,8 +62,7 @@ Demo customer flows: `/table/T04` (table QR), `/menu` → checkout, `/order/KB-D
 (find an order from a code *or* a link), `/login` (sign in / create an account),
 `/account` (history, live orders, saved details), `/driver/apply` (driver onboarding),
 `/community` (meals for neighbours in need) and `/community/demo-community-offer`
-(first-comment-wins claim), `/music` (the room's music, requests and the sound switch),
-`/pay/demo-pay-kb-demo10` (the secure link a WhatsApp order receives) and
+(first-comment-wins claim), `/pay/demo-pay-kb-demo10` (the secure link a WhatsApp order receives) and
 `/feedback/demo-feedback-kb-demo08` (a settled table's feedback → Google review draft). The private driver portal link is generated in
 **Admin → Driver management** after approval; try `WELCOME10` at checkout.
 
@@ -135,7 +134,8 @@ Demo customer flows: `/table/T04` (table QR), `/menu` → checkout, `/order/KB-D
   Khan Baba logo opens for admins and managers — every admin option on one screen).
 - **Music desk** (`/counter/music`, and the same studio in **Admin → Music system**): the live player with
   stop / resume / replay / next, the day-by-time schedule, the library, guest requests awaiting approval and the
-  on-demand charge controls.
+  on-demand charge controls. The music is a room thing: it plays for the dine-in floor and the display TV, and
+  never appears on the online ordering website.
 
 ### Platform engine
 
@@ -225,17 +225,16 @@ Demo customer flows: `/table/T04` (table QR), `/menu` → checkout, `/order/KB-D
   range and the bill range, ready for staff to copy or open straight into Google's own review page. Google forbids a
   third party from posting a review in a guest's name, so the final publish is a one-tap hand-off — the draft, the
   copy button and the tracking of draft → published → skipped all live in **Admin → Feedback & Google**.
-- **Lahore cultural theme.** `data-theme="lahore"` on `<html>` (set by the music player, or forced from
-  **Admin → Music system**) brings the deep-green/marigold palette, arched motifs and the low-volume room sound.
-  Every visitor — online or at a table — has a persistent sound switch, and the choice is remembered in
-  `localStorage`. Ambience never starts above 20/100 and staff cannot raise it past 60.
+- **Lahore cultural theme.** `data-theme="lahore"` on `<html>` (set from the house theme setting, controlled in
+  **Admin → Music system**) brings the deep-green/marigold palette and arched motifs. Music itself is for the room:
+  dine-in guests hear it through the speakers and follow it on the display TV — the customer website carries no
+  music page and no website player, so online customers are never exposed to it.
 - **Music system** (`lib/music.ts`). Tracks can be audio files or YouTube links and are tagged `music` or
   `religious` (naat, tilawat, qawwali). Collections group tracks; schedules play a collection by **day of week and
   time window** with priority (a Friday 17:00–20:00 religious collection beats the lunch service, and a window may
   cross midnight). Counter and admin can stop, resume, replay the current track or skip to the next at any time; the
-  player is a singleton row so every device shows the same thing. Guests can **request a song** with a mandatory
-  link; requests wait for staff approval in `/music`, `/counter/music` and **Admin → Music system**, and an approved
-  request becomes a track in the "On demand" collection.
+  player is a singleton row so every device shows the same thing. Approved song requests (logged at the counter)
+  become a track in the "On demand" collection.
 - **On-demand music charging.** Each approved request can carry a charge from the predefined rules (base $5, peak
   $8 between 18:00 and 21:30, both editable) or any amount staff choose — including **zero** to waive it. The charge
   is posted to `orders.music_charge_cents`, printed on the bill and shown on the guest's own request card. Maximum
@@ -402,7 +401,6 @@ app/
   driver/apply/            staged driver onboarding
   driver/[token]/          signed driver portal (map, GPS, ledger, ATO CSV)
   table/[code]/            table QR ordering
-  music/                   the room's music, requests and the sound switch
   pay/[token]/             the secure payment link sent over WhatsApp
   feedback/[token]/        two-tap feedback → Google review draft
   whats-new/               public release feed
@@ -426,7 +424,7 @@ lib/
   promotions.ts            customer offers + driver rewards
   integrations/            detached Square POS bridge + Facebook Graph helpers
   whatsapp/                Cloud API client, catalogue publishing, order intake
-  music.ts                 player singleton, schedules, religious rules, song charges
+  music.ts                 player singleton, schedules, religious rules, song charges (room only)
   feedback.ts              feedback invites, party size, bill range, Google drafts
   dine-in.ts               parking, counter settlement, table release
   production.ts            materials, recipes, batches, cost postings

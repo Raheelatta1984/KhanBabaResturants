@@ -145,5 +145,15 @@ export const RELEASE_NOTES: BundledReleaseNote[] = [
       "category": "feature",
       "version": "3.11.0"
     }
+  },
+  {
+    "prNumber": 36,
+    "note": {
+      "title": "One batch per ticket in the kitchen, and the music stays in the room",
+      "summary": "Starting more dishes from the same order now puts them under the ticket's single production batch — one run per order, every dish listed under it, closing when the last dish is out. The website no longer carries the room's music: it plays for the dine-in floor and the display TV only.",
+      "body": "The kitchen's production/preparation section now reads one batch per ticket. The first item a chief starts opens the ticket's batch as before, and every other item started from the same order joins that same batch — each drawing its own recipe's materials and adding its cost — instead of opening a run of its own. All of the ticket's dishes are listed under the one batch, the batch completes itself when the last dish is plated (or whole when the ticket is bumped), and completing it by hand no longer costs the recipe twice.\n\nMusic is a room thing, so it has come off the online ordering website entirely: no Music link in the menu, no website player, no guest music page and no online song requests. Dine-in guests hear the room's soundtrack through the speakers and follow it on the display TV; the counter and admin consoles keep every control, and the site keeps its Lahore look.",
+      "category": "feature",
+      "version": "3.12.0"
+    }
   }
 ];
