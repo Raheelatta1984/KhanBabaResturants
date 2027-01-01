@@ -5,6 +5,7 @@ import {
   AlertError,
   latestAlertId,
   listAlertsSince,
+  listLiveAlerts,
   resolveStaffAlertPrefs,
   setAlertsMasterEnabled,
   setDepartmentAlertDefaults,
@@ -26,10 +27,15 @@ const ALL_ROLES: Role[] = ["admin", "manager", "counter", "kitchen", "delivery"]
  * takes effect on already-open kitchen/counter screens within seconds.
  *
  * `?baseline=1` is the first poll on a fresh screen: it returns where the
- * feed currently is and sounds nothing, so opening the kitchen mid-service
- * does not replay the day. (The cursor itself may legitimately be 0 on a
- * quiet day — the first alert ever recorded has id 1 — so baseline is its
- * own flag, never inferred from the cursor.)
+ * feed currently is and shows no NEW alerts, so opening the kitchen
+ * mid-service does not replay the day's banners. (The cursor itself may
+ * legitimately be 0 on a quiet day — the first alert ever recorded has id 1 —
+ * so baseline is its own flag, never inferred from the cursor.)
+ *
+ * `live` is different: it is every alert for this login's departments whose
+ * order is still waiting on that desk. It is returned on every poll (baseline
+ * included) and is what lets a screen keep sounding an unaccepted order every
+ * few seconds until the counter accepts it or somebody opens it.
  *
  * This route is read-only for staff. There is deliberately no way for a
  * counter or kitchen login to change its sound here — writes are POST below
@@ -43,15 +49,17 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const afterIdRaw = Number(url.searchParams.get("afterId") ?? "0");
   const afterId = Number.isInteger(afterIdRaw) && afterIdRaw > 0 ? afterIdRaw : 0;
-  const [{ masterEnabled, prefs }, latestId] = await Promise.all([
+  const [{ masterEnabled, prefs }, latestId, live] = await Promise.all([
     resolveStaffAlertPrefs(db, session),
     latestAlertId(db, session.role),
+    listLiveAlerts(db, session.role),
   ]);
   const baseline = url.searchParams.get("baseline") === "1";
   const alerts = baseline ? [] : await listAlertsSince(db, session.role, afterId, 20);
   return NextResponse.json({
     ok: true,
     alerts,
+    live,
     latestId,
     masterEnabled,
     prefs,

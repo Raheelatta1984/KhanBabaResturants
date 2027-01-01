@@ -3607,9 +3607,11 @@ async function main() {
   } = alertsPure;
   const {
     AlertError,
+    alertIsAwaitingAction,
     getDepartmentAlertDefaults,
     latestAlertId,
     listAlertsSince,
+    listLiveAlerts,
     resolveStaffAlertPrefs,
     setDepartmentAlertDefaults,
     setStaffAlertOverride,
@@ -3791,6 +3793,108 @@ async function main() {
       ),
     deliveryFeed.filter((a) => a.order_code === alertDelivery.order.code).map((a) => a.event_type),
   );
+  // --- The ringing set: an order keeps sounding until the desk acts on it.
+  // A screen polls `live` alongside the feed, so the sound repeats every few
+  // seconds while the order waits and stops by itself the moment somebody
+  // accepts it — no ring after the order is dealt with.
+  check(
+    "a counter new-order alert rings only while the order is unaccepted",
+    alertIsAwaitingAction("counter_new_order", "pending_confirm", "pickup") === true &&
+      alertIsAwaitingAction("counter_new_order", "confirmed", "pickup") === false &&
+      alertIsAwaitingAction("counter_new_order", "cancelled", "pickup") === false,
+  );
+  check(
+    "a kitchen ticket rings until the kitchen finishes it",
+    alertIsAwaitingAction("kitchen_new_ticket", "confirmed", "pickup") === true &&
+      alertIsAwaitingAction("kitchen_new_ticket", "preparing", "pickup") === true &&
+      alertIsAwaitingAction("kitchen_new_ticket", "ready", "pickup") === false,
+  );
+  check(
+    "a ready alert only rings for the channel it belongs to",
+    alertIsAwaitingAction("delivery_ready", "ready", "delivery") === true &&
+      alertIsAwaitingAction("delivery_ready", "ready", "pickup") === false &&
+      alertIsAwaitingAction("collection_ready", "awaiting_collection", "pickup") === true &&
+      alertIsAwaitingAction("ready_to_serve", "ready", "dine_in") === true &&
+      alertIsAwaitingAction("ready_to_serve", "ready", "delivery") === false,
+  );
+
+  const ringingOrder = await createOrder(db, {
+    channel: "delivery",
+    customerName: "Ringing Customer",
+    phone: "0422222223",
+    address: "9 Bulolo Drive",
+    suburb: "Whalan",
+    postcode: "2770",
+    paymentMethod: "online",
+    items: [{ itemId: items[0].id, variantId: items[0].variants[0].id, qty: 3 }],
+  });
+  const liveBeforeAccept = await listLiveAlerts(db, "counter");
+  check(
+    "a newly placed order is in the counter's ringing set",
+    liveBeforeAccept.some(
+      (a) =>
+        a.event_type === "counter_new_order" &&
+        a.order_code === ringingOrder.order.code &&
+        a.order_status === "pending_confirm",
+    ),
+    liveBeforeAccept.filter((a) => a.order_code === ringingOrder.order.code),
+  );
+  check(
+    "…and it is not yet ringing the kitchen (nobody has accepted it)",
+    !(await listLiveAlerts(db, "kitchen")).some(
+      (a) => a.order_code === ringingOrder.order.code,
+    ),
+  );
+  await confirmOrder(db, ringingOrder.order.id, "Counter Tester");
+  const liveAfterAccept = await listLiveAlerts(db, "counter");
+  check(
+    "accepting the order drops it from the counter's ringing set",
+    !liveAfterAccept.some(
+      (a) =>
+        a.event_type === "counter_new_order" &&
+        a.order_code === ringingOrder.order.code,
+    ),
+    liveAfterAccept.filter((a) => a.order_code === ringingOrder.order.code),
+  );
+  const kitchenLive = await listLiveAlerts(db, "kitchen");
+  check(
+    "…and hands the ring to the kitchen until it is packed",
+    kitchenLive.some(
+      (a) =>
+        a.event_type === "kitchen_new_ticket" &&
+        a.order_code === ringingOrder.order.code &&
+        (a.order_status === "confirmed" || a.order_status === "preparing"),
+    ),
+    kitchenLive.filter((a) => a.order_code === ringingOrder.order.code),
+  );
+  await markOrderReady(db, ringingOrder.order.id, "Chef Tester");
+  check(
+    "packing the order stops the kitchen ring and starts the delivery desk's",
+    !(await listLiveAlerts(db, "kitchen")).some(
+      (a) => a.order_code === ringingOrder.order.code,
+    ) &&
+      (await listLiveAlerts(db, "delivery")).some(
+        (a) =>
+          a.event_type === "delivery_ready" &&
+          a.order_code === ringingOrder.order.code,
+      ),
+  );
+
+  check(
+    "the watcher keeps sounding a live alert every few seconds until it is acted on",
+    /REPEAT_MS\s*=\s*5000/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      /data\.live/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      /setInterval\(\(\) => \{/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      /\/order\/\$\{/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      /live/.test(read("app/api/ops/alerts/route.ts")),
+  );
+  check(
+    "the driver portal polls for newly assigned jobs and sounds a chime",
+    /\/api\/driver\/order\/job\?credentialId=/.test(read("components/DriverPortal.tsx")) &&
+      /setInterval\(/.test(read("components/DriverPortal.tsx")) &&
+      /playDriverNotificationSound/.test(read("components/DriverPortal.tsx")),
+  );
+
   check(
     "every staff screen mounts the watcher and only the admin API writes settings",
     /StaffAlertWatcher/.test(read("components/portal/PortalNav.tsx")) &&

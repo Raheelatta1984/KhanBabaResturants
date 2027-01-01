@@ -57,10 +57,15 @@ export async function POST(request: NextRequest) {
           postcode: string | null;
           delivery_lat: number | null;
           delivery_lng: number | null;
-          customer_fee_cents: number;
+          customer_fee_cents: number | null;
+          delivery_fee_cents: number | null;
         }
       >(
-        `SELECT o.* FROM orders o JOIN delivery_jobs j ON o.id = j.order_id WHERE j.id = $1`,
+        // customer_fee_cents lives on the job, not the order — read it there so
+        // the driver sees the real amount, as the portal page does.
+        `SELECT o.*, j.customer_fee_cents AS customer_fee_cents
+           FROM orders o JOIN delivery_jobs j ON o.id = j.order_id
+          WHERE j.id = $1`,
         [jobId],
       );
 
@@ -92,7 +97,7 @@ export async function POST(request: NextRequest) {
         success: true,
         summary: {
           orderCode: orderRow.code,
-          amount: money(orderRow.customer_fee_cents),
+          amount: money(orderRow.customer_fee_cents ?? orderRow.delivery_fee_cents ?? 0),
           location: {
             address: orderRow.address,
             suburb: orderRow.suburb,
