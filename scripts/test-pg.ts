@@ -3881,11 +3881,24 @@ async function main() {
   );
 
   check(
-    "the watcher keeps sounding a live alert every few seconds until it is acted on",
-    /REPEAT_MS\s*=\s*5000/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+    "the watcher reminds once a minute — not every few seconds — until the order is acted on",
+    /const REMIND_MS = 60_000/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      !/REPEAT_MS\s*=\s*5000/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
       /data\.live/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
       /setInterval\(\(\) => \{/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      /takeDueReminder\(/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      /lastHeardAt/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
       /live/.test(read("app/api/ops/alerts/route.ts")),
+  );
+  check(
+    "one reminder per minute: each waiting order keeps its own clock and they take turns",
+    /function takeDueReminder\(/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      /heard \+ intervalMs > now\) continue/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      /heard < \(oldest\.lastHeardAt \?\? 0\)\) oldest = alert/.test(
+        read("components/portal/StaffAlertWatcher.tsx"),
+      ) &&
+      /due\.lastHeardAt = now/.test(read("components/portal/StaffAlertWatcher.tsx")) &&
+      !/REPEAT_MS/.test(read("components/portal/StaffAlertWatcher.tsx")),
   );
 
   // --- Spoken alerts + the desk's own "Open order"
