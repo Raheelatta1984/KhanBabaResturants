@@ -185,7 +185,38 @@ export type StaffAlertEventRow = {
   title: string;
   detail: string | null;
   created_at: string;
+  /** The order's status when the feed was read (null when the order is gone). */
+  order_status: string | null;
 };
+
+/**
+ * Is this alert still waiting for the desk that hears it? An alert is "live"
+ * from the moment it is written until the order moves past the stage the alert
+ * represents — the counter accepts, the kitchen starts/finishes, the order is
+ * completed or cancelled. This is the rule that lets a staff screen keep
+ * sounding an order every few seconds until somebody acts on it, instead of
+ * ringing once and forgetting it.
+ */
+export function alertIsAwaitingAction(
+  eventType: AlertEventType,
+  orderStatus: string | null,
+  channel: string | null,
+): boolean {
+  switch (eventType) {
+    case "counter_new_order":
+      return orderStatus === "pending_confirm";
+    case "kitchen_new_ticket":
+      return orderStatus === "confirmed" || orderStatus === "preparing";
+    case "delivery_ready":
+      return orderStatus === "ready" && channel === "delivery";
+    case "collection_ready":
+      return orderStatus === "awaiting_collection";
+    case "ready_to_serve":
+      return orderStatus === "ready" && (channel === "dine_in" || channel === "table");
+    default:
+      return false;
+  }
+}
 
 export type AlertOrderRef = {
   id: number;
@@ -272,11 +303,45 @@ export async function listAlertsSince(
 ): Promise<StaffAlertEventRow[]> {
   const departments = departmentsForRole(role);
   return db.query<StaffAlertEventRow>(
-    `SELECT id, event_type, department, order_id, order_code, channel, customer_name, title, detail, created_at
-     FROM staff_alert_events
-     WHERE id > $1 AND department = ANY($2::text[])
-     ORDER BY id ASC LIMIT $3`,
+    `SELECT a.id, a.event_type, a.department, a.order_id, a.order_code, a.channel,
+            a.customer_name, a.title, a.detail, a.created_at, o.status AS order_status
+     FROM staff_alert_events a
+     LEFT JOIN orders o ON o.id = a.order_id
+     WHERE a.id > $1 AND a.department = ANY($2::text[])
+     ORDER BY a.id ASC LIMIT $3`,
     [afterId, departments, limit],
+  );
+}
+
+/**
+ * Alerts for a role's departments whose order is STILL waiting on that desk —
+ * the "ringing" set. A screen polls this alongside the incremental feed: while
+ * an order is unaccepted (or the kitchen has not acted), its alert stays here
+ * and the screen keeps sounding it every few seconds; the moment the order is
+ * accepted, bumped or completed it drops out and the sound stops on its own.
+ */
+export async function listLiveAlerts(
+  db: Db,
+  role: Role,
+  limit = 50,
+): Promise<StaffAlertEventRow[]> {
+  const departments = departmentsForRole(role);
+  return db.query<StaffAlertEventRow>(
+    `SELECT a.id, a.event_type, a.department, a.order_id, a.order_code, a.channel,
+            a.customer_name, a.title, a.detail, a.created_at, o.status AS order_status
+     FROM staff_alert_events a
+     LEFT JOIN orders o ON o.id = a.order_id
+     WHERE a.department = ANY($1::text[])
+       AND (
+         (a.event_type = 'counter_new_order' AND o.status = 'pending_confirm')
+         OR (a.event_type = 'kitchen_new_ticket' AND o.status IN ('confirmed','preparing'))
+         OR (a.event_type = 'delivery_ready' AND o.status = 'ready' AND a.channel = 'delivery')
+         OR (a.event_type = 'collection_ready' AND o.status = 'awaiting_collection')
+         OR (a.event_type = 'ready_to_serve' AND o.status = 'ready' AND a.channel IN ('dine_in','table'))
+       )
+     ORDER BY a.id ASC
+     LIMIT $2`,
+    [departments, limit],
   );
 }
 

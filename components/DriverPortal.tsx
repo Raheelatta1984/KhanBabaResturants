@@ -6,6 +6,10 @@ import { DeliveryMap, type DeliveryMapData } from "./DeliveryMap";
 import { Icon } from "./Icon";
 import { money } from "@/lib/money";
 import { formatDate } from "@/lib/time";
+import {
+  playDriverNotificationSound,
+  unlockDriverSound,
+} from "./driver-sound";
 
 export type DriverPortalData = {
   token: string;
@@ -57,29 +61,78 @@ export function DriverPortal({ initial }: { initial: DriverPortalData }) {
   const [sharing, setSharing] = useState(false);
   const [status, setStatus] = useState("Location sharing is off");
   const [delivering, setDelivering] = useState(false);
-  const [completed, setCompleted] = useState(
-    initial.job?.status === "delivered",
-  );
+  // The active job is state, not just the server-rendered initial value: the
+  // portal polls for assignments, so a delivery lands here by itself.
+  const [job, setJob] = useState<DriverPortalData["job"]>(initial.job);
+  const [completed, setCompleted] = useState(initial.job?.status === "delivered");
   const [fee, setFee] = useState<number | null>(null);
   const [soundNotification, setSoundNotification] = useState(initial.soundNotification ?? true);
   const [trackingIntervalKm, setTrackingIntervalKm] = useState(initial.trackingIntervalKm ?? 0.05);
   const watchId = useRef<number | null>(null);
   const lastSent = useRef<{ lat: number; lng: number; timestamp: number } | null>(null);
   const lastKm = useRef(0);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const jobIdRef = useRef<number | null>(initial.job?.id ?? null);
 
   // Play sound notification for order acceptance
   function playAcceptanceSound() {
-    if (soundNotification) {
-      if (audioRef.current) {
-        audioRef.current.play().catch(() => {});
-      } else {
-        // Fallback to browser audio notification
-        const audio = new Audio("/sounds/order-accepted.mp3");
-        audio.play().catch(() => {});
+    if (soundNotification) playDriverNotificationSound();
+  }
+
+  // Browsers only allow sound after a tap. Unlock on the first gesture so the
+  // automatic "a delivery just landed" chime is actually audible.
+  useEffect(() => {
+    const unlock = () => {
+      void unlockDriverSound();
+    };
+    window.addEventListener("pointerdown", unlock);
+    window.addEventListener("keydown", unlock);
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+    };
+  }, []);
+
+  // Poll for the driver's live job. A new assignment appears here on its own
+  // (with a chime) — the driver never has to reload to see order information.
+  useEffect(() => {
+    if (!initial.credentialId) return;
+    let cancelled = false;
+    async function tick() {
+      try {
+        const res = await fetch(
+          `/api/driver/order/job?credentialId=${initial.credentialId}`,
+          { cache: "no-store" },
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ok: boolean;
+          job: DriverPortalData["job"];
+        };
+        if (cancelled || !data.ok) return;
+        const next = data.job;
+        const nextId = next?.id ?? null;
+        const previousId = jobIdRef.current;
+        jobIdRef.current = nextId;
+        if (
+          next &&
+          nextId !== previousId &&
+          next.status === "requested" &&
+          soundNotification
+        ) {
+          playAcceptanceSound();
+        }
+        setJob(next);
+        setCompleted(next?.status === "delivered");
+      } catch {
+        /* offline — the next tick retries */
       }
     }
-  }
+    const timer = window.setInterval(() => void tick(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [initial.credentialId, soundNotification]);
 
   // Calculate distance in km between two lat/lng points (Haversine)
   function calculateDistanceKm(lat1: number, lng1: number, lat2: number, lng2: number) {
@@ -119,7 +172,7 @@ export function DriverPortal({ initial }: { initial: DriverPortalData }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           credentialId: initial.credentialId,
-          jobId: initial.job?.id,
+          jobId: job?.id,
           lat: position.coords.latitude,
           lng: position.coords.longitude,
           accuracyM: position.coords.accuracy,
@@ -162,13 +215,13 @@ export function DriverPortal({ initial }: { initial: DriverPortalData }) {
   }, [sharing, trackingIntervalKm]);
 
   async function acceptOrder() {
-    if (!initial.job) return;
+    if (!job) return;
     setDelivering(true);
     try {
       const res = await fetch("/api/driver/order/accept", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ credentialId: initial.credentialId, jobId: initial.job.id }),
+        body: JSON.stringify({ credentialId: initial.credentialId, jobId: job.id }),
       });
       const data = (await res.json()) as { error?: string; summary?: any; soundNotification?: boolean };
       if (!res.ok) throw new Error(data.error ?? "Could not accept order");
@@ -188,13 +241,13 @@ export function DriverPortal({ initial }: { initial: DriverPortalData }) {
   }
 
   async function markDelivered() {
-    if (!initial.job) return;
+    if (!job) return;
     setDelivering(true);
     try {
       const res = await fetch("/api/driver/order/deliver", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ credentialId: initial.credentialId, jobId: initial.job.id }),
+        body: JSON.stringify({ credentialId: initial.credentialId, jobId: job.id }),
       });
       const data = (await res.json()) as { error?: string; driverFeeCents?: number };
       if (!res.ok) throw new Error(data.error ?? "Could not mark delivered");
@@ -208,13 +261,13 @@ export function DriverPortal({ initial }: { initial: DriverPortalData }) {
   }
 
   async function markUnsuccessful() {
-    if (!initial.job) return;
+    if (!job) return;
     setDelivering(true);
     try {
       const res = await fetch("/api/driver/order/unsuccessful", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ credentialId: initial.credentialId, jobId: initial.job.id, reason: "Unsuccessful delivery" }),
+        body: JSON.stringify({ credentialId: initial.credentialId, jobId: job.id, reason: "Unsuccessful delivery" }),
       });
       const data = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(data.error ?? "Could not mark unsuccessful");
@@ -230,9 +283,6 @@ export function DriverPortal({ initial }: { initial: DriverPortalData }) {
 
   return (
     <div className="driver-portal">
-      {/* Sound notification audio element */}
-      <audio ref={audioRef} src="/sounds/order-accepted.mp3" preload="auto" />
-
       <div className="grid grid-3" style={{ marginBottom: 18 }}>
         <div className="stat-card">
           <span>Commission rate</span>
@@ -251,44 +301,44 @@ export function DriverPortal({ initial }: { initial: DriverPortalData }) {
         </div>
       </div>
 
-      {initial.job ? (
+      {job ? (
         <section className="panel" style={{ marginBottom: 18 }}>
           <div className="panel-head">
-            <h3>Active delivery · {initial.job.orderCode}</h3>
+            <h3>Active delivery · {job.orderCode}</h3>
             <span className={`badge ${completed ? "badge-green" : "badge-blue"}`}>
-              {completed ? "Delivered" : initial.job.status.replace(/_/g, " ")}
+              {completed ? "Delivered" : job.status.replace(/_/g, " ")}
             </span>
           </div>
-          
+
           {/* Summary Info: amount, suburb/street, total KM, total ETA */}
           <div className="summary-info" style={{ marginBottom: 12, padding: 12, background: "var(--bg-muted)", borderRadius: 6 }}>
             <div className="grid grid-3" style={{ gap: 12 }}>
               <div>
                 <span className="small muted">Delivery amount</span>
-                <b style={{ display: "block", fontSize: "1.1rem" }}>{initial.job.summary.amount}</b>
+                <b style={{ display: "block", fontSize: "1.1rem" }}>{job.summary.amount}</b>
               </div>
               <div>
                 <span className="small muted">Location</span>
                 <b style={{ display: "block", fontSize: "1.1rem" }}>
-                  {initial.job.summary.location.address}, {initial.job.summary.location.suburb}, {initial.job.summary.location.postcode}
+                  {job.summary.location.address}, {job.summary.location.suburb}, {job.summary.location.postcode}
                 </b>
               </div>
               <div>
                 <span className="small muted">Total KM / ETA</span>
                 <b style={{ display: "block", fontSize: "1.1rem" }}>
-                  {initial.job.summary.totalKm.toFixed(2)} km / {initial.job.summary.estimatedTimeMinutes} min
+                  {job.summary.totalKm.toFixed(2)} km / {job.summary.estimatedTimeMinutes} min
                 </b>
               </div>
             </div>
           </div>
 
           <DeliveryMap
-            data={initial.job.tracking}
+            data={job.tracking}
             title="Your route"
-            refreshUrl={`/api/driver/order/track?credentialId=${initial.credentialId}&jobId=${initial.job.id}`}
+            refreshUrl={`/api/driver/order/track?credentialId=${initial.credentialId}&jobId=${job.id}`}
           />
           <div className="row" style={{ marginTop: 14, gap: 10, flexWrap: "wrap" }}>
-            {!completed && initial.job.status === "requested" && (
+            {!completed && job.status === "requested" && (
               <button
                 type="button"
                 className="btn btn-primary"
