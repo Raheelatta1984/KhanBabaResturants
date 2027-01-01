@@ -1,0 +1,7 @@
+{
+  "title": "New orders are read out loud, and Open shows your own screen",
+  "summary": "A counter or kitchen screen now says each order out loud — customer, location, items and whether the money is already paid — so the alert reaches staff who are not at the screen. The banner shouts the location and payment state, and Open highlights the ticket on your own desk instead of the customer's page.",
+  "body": "Spoken alerts are set per desk in Master alert setup (administrator only) with 'Read the order out loud', on by default, and repeat with the sound every 5 seconds until the order is accepted or opened. Counter logins are addressed by name: 'Ayesha, attention counter. We have received a new order for click and collect. Customer Sara from Mount Druitt. Order KB-1042. One chicken biryani, hot. Total 84 dollars. Payment due at the counter.' Kitchen logins hear: 'Chef Bilal, attention kitchen. We have received a new order request for preparation. Please prepare 2 garlic naan, 1 chicken biryani...' Tap 'Enable spoken alerts and sound' once on each staff screen so the browser allows the voice. 'Open order' now goes to /counter?focus=, /kitchen?focus=, /delivery?focus= or /admin/orders?focus= with that ticket highlighted. The customer tracking view stays as a separate 'Customer view' link.",
+  "category": "portal",
+  "version": "3.10.0"
+}

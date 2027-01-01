@@ -1244,5 +1244,13 @@ CREATE TABLE IF NOT EXISTS staff_alert_events (
 );
 CREATE INDEX IF NOT EXISTS idx_staff_alert_events_dept ON staff_alert_events(department, id DESC);
 
+-- What the screen reads out loud. The alert row already carries the title and
+-- one line of detail; this is the facts of the order as they were at the
+-- moment the ticket changed desk - the channel, the customer's location, every
+-- item with its quantity and spice, the total and whether the money is already
+-- paid. Stored once, at the hand-off, so an announcement never has to re-read
+-- the order (and never changes under the reader): see lib/staff-voice.ts.
+ALTER TABLE staff_alert_events ADD COLUMN IF NOT EXISTS speech TEXT;
+
 -- Application-managed like the tables above: closed to the Supabase Data API.
 ALTER TABLE public.staff_alert_events ENABLE ROW LEVEL SECURITY;

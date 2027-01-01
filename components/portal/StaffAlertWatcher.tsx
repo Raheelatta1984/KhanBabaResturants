@@ -12,8 +12,21 @@ import {
   type AlertPrefsByEvent,
 } from "@/lib/alerts";
 import type { Role } from "@/lib/auth/core";
+import {
+  alertHighlight,
+  parseSpokenFacts,
+  speakStaffAlert,
+  type SpokenOrderFacts,
+} from "@/lib/staff-voice";
 import { Icon } from "../Icon";
 import { isAlertSoundUnlocked, playAlertSound, unlockAlertSound } from "./alert-sound";
+import {
+  alertSpeechSupported,
+  primeAlertSpeech,
+  speakAlert,
+  stopAlertSpeech,
+  unlockAlertSpeech,
+} from "./alert-speech";
 
 type StaffPrefs = { masterEnabled: boolean; prefs: AlertPrefsByEvent };
 
@@ -27,6 +40,8 @@ type AlertFeedItem = {
   detail: string | null;
   created_at: string;
   order_status?: string | null;
+  /** JSON SpokenOrderFacts — the order as it was when the ticket landed. */
+  speech?: string | null;
 };
 
 type FeedResponse = {
@@ -46,10 +61,21 @@ type Banner = {
   /** The order this banner opens. Null when the alert has no order attached. */
   orderCode: string | null;
   href: string;
+  /** Where the customer is — or which table — so the banner names it. */
+  place: string | null;
+  /** Paid / pay at counter — the thing staff most often need to know at a glance. */
+  payment: string;
+  paymentTone: "paid" | "due" | "refunded";
 };
 
 /** An alert the screen is still sounding, with the sound it should play. */
-type Ringing = AlertFeedItem & { prefs: AlertPrefs | null };
+type Ringing = AlertFeedItem & {
+  prefs: AlertPrefs | null;
+  /** What to say out loud for this alert (role-aware, resolved once). */
+  line: string | null;
+  /** The banner the staff member dismissed for this alert, if any. */
+  bannerDismissed?: boolean;
+};
 
 /** The pause between rings. The order keeps sounding until somebody acts. */
 const REPEAT_MS = 5000;
@@ -78,37 +104,93 @@ function saveAcked(ids: Iterable<number>): void {
   }
 }
 
+/** Facts for an alert: the captured blob, or the little we know without it. */
+function factsFor(alert: AlertFeedItem): SpokenOrderFacts | null {
+  return (
+    parseSpokenFacts(alert.speech) ?? {
+      code: alert.order_code ?? "",
+      channel: alert.channel ?? "",
+      customerName: alert.customer_name ?? "",
+      location: null,
+      tableName: null,
+      subtotalCents: 0,
+      totalCents: 0,
+      paymentStatus: "unpaid",
+      paymentMethod: "counter",
+      items: [],
+      notes: null,
+    }
+  );
+}
+
+/**
+ * Where "Open order" goes for each desk. The order page is the customer's
+ * tracking view, so a counter or kitchen login is sent to its OWN screen with
+ * that ticket highlighted instead:
+ *
+ *   counter   → /counter?focus=KB-1042   (accept / payment / handover)
+ *   kitchen   → /kitchen?focus=KB-1042   (ticket columns with item prep)
+ *   delivery  → /delivery?focus=KB-1042  (courier runs)
+ *   admin     → /admin/orders?focus=…    (the order register)
+ */
+export function focusHrefFor(role: Role, orderCode: string | null, fallback: string): string {
+  if (!orderCode) return fallback;
+  const code = encodeURIComponent(orderCode);
+  switch (role) {
+    case "counter":
+      return `/counter?focus=${code}`;
+    case "kitchen":
+      return `/kitchen?focus=${code}`;
+    case "delivery":
+      return `/delivery?focus=${code}`;
+    case "admin":
+    case "manager":
+      return `/admin/orders?focus=${code}`;
+    default:
+      return fallback;
+  }
+}
+
 /**
  * The sound a staff screen makes when work lands on its desk — and keeps
  * making until somebody acts.
  *
  * Mounted once by PortalNav (every staff screen), it polls the alert feed for
- * the departments this login may hear — counter logins get new orders and
- * click-&-collect ready alerts, kitchen logins get forwarded tickets, the
- * delivery desk gets packed deliveries — and, for each new alert:
- *   1. plays the sound the ADMINISTRATOR configured for that event type
- *      (this component can preview it after a tap, never change it),
- *   2. shows a banner naming the order, whose Open button goes straight to
- *      that order, and
- *   3. refreshes the page so the ticket itself appears immediately.
+ * the departments this login may hear and, for each new alert:
+ *   1. plays the sound the ADMINISTRATOR configured for that event type,
+ *   2. READS THE ORDER OUT LOUD when the administrator enabled speech for that
+ *      desk (lib/staff-voice.ts): "Ayesha, attention counter. We have received
+ *      a new order for click and collect. Customer Ayesha from Mount Druitt.
+ *      Order KB-1042. One chicken biryani, hot. Total 84 dollars. Payment due
+ *      at the counter." This is what reaches somebody who is not standing in
+ *      front of the screen,
+ *   3. shows a banner naming the customer, their location and whether the
+ *      money is already paid, and
+ *   4. refreshes the page so the ticket itself appears immediately.
  *
- * It does not ring once and forget. While an alert's order is still waiting on
- * this desk (the server's `live` set), the screen sounds it again every five
- * seconds. Tapping Open — or Dismiss — acknowledges that alert on this screen
- * and it stops; accepting the order (or the kitchen acting on it) makes the
- * server drop it from `live`, which stops it everywhere on its own. So a new
- * order is impossible to miss and impossible to keep hearing after it is
- * dealt with.
+ * While an alert's order is still waiting on this desk (the server's `live`
+ * set) it sounds again every five seconds. Opening or dismissing acknowledges
+ * it here; accepting the order makes the server drop it from `live`, stopping
+ * it everywhere on its own. The "Open order" button opens THIS desk's screen
+ * with the ticket highlighted — never the customer's tracking page.
  *
- * The first poll only takes a baseline for NEW alerts (the newest alert id at
- * sign-in), so opening the counter mid-service does not replay the whole day
- * as banners — but genuinely pending orders are still in `live` and do ring.
+ * The first poll only takes a baseline for NEW alerts, so opening the counter
+ * mid-service does not replay the day as banners — but genuinely pending
+ * orders are still in `live` and do ring.
  */
-export function StaffAlertWatcher({ role }: { role: Role }) {
+export function StaffAlertWatcher({
+  role,
+  staffName,
+}: {
+  role: Role;
+  /** The signed-in staff member, addressed by name in the spoken line. */
+  staffName?: string;
+}) {
   const router = useRouter();
   const [banners, setBanners] = useState<Banner[]>([]);
   const [unlocked, setUnlocked] = useState(false);
   const [needsSound, setNeedsSound] = useState(false);
+  const [needsSpeech, setNeedsSpeech] = useState(false);
   const afterIdRef = useRef<number | null>(null);
   const prefsRef = useRef<StaffPrefs | null>(null);
   /** Alerts this screen is still sounding, by alert id. */
@@ -119,11 +201,12 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
   const refreshTimer = useRef<number | null>(null);
   const inFlight = useRef(false);
 
-  // The "enable sound" tap: unlocks the browser's audio (and asks for
-  // notification permission) and previews this login's own alert sound.
+  // The "enable sound" tap: unlocks the browser's audio and speech (and asks
+  // for notification permission) and previews this login's own alert.
   // It changes nothing on the server — the administrator's choice stands.
   async function enableSound() {
     const ok = await unlockAlertSound();
+    unlockAlertSpeech();
     setUnlocked(ok || isAlertSoundUnlocked());
     if (!ok) return;
     if ("Notification" in window && Notification.permission === "default") {
@@ -135,6 +218,9 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
         const prefs = current.prefs[type];
         if (prefsMakeSound(prefs, current.masterEnabled)) {
           playAlertSound(prefs);
+          if (prefs.speak && alertSpeechSupported()) {
+            speakAlert("Alert sound enabled. Orders will be read out loud on this screen.");
+          }
           break;
         }
       }
@@ -145,6 +231,21 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
     ackedRef.current.add(id);
     saveAcked(ackedRef.current);
     ringingRef.current.delete(id);
+    stopAlertSpeech();
+    setBanners((prev) => {
+      const next = prev.filter((b) => b.id !== id);
+      if (next.length === 0 && titleRef.current) {
+        document.title = titleRef.current;
+        titleRef.current = null;
+      }
+      return next;
+    });
+  }
+
+  /** Hide the banner but keep the alert ringing — it is still not dealt with. */
+  function dismissBanner(id: number) {
+    const entry = ringingRef.current.get(id);
+    if (entry) entry.bannerDismissed = true;
     setBanners((prev) => {
       const next = prev.filter((b) => b.id !== id);
       if (next.length === 0 && titleRef.current) {
@@ -159,6 +260,7 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
     let cancelled = false;
 
     ackedRef.current = new Set(loadAcked());
+    primeAlertSpeech();
 
     const tryUnlockFromGesture = () => {
       if (isAlertSoundUnlocked()) setUnlocked(true);
@@ -186,9 +288,14 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
         const data = (await res.json()) as FeedResponse;
         if (cancelled || !data.ok) return;
         prefsRef.current = { masterEnabled: data.masterEnabled, prefs: data.prefs };
+        const myEvents = eventTypesForRole(role);
         setNeedsSound(
-          eventTypesForRole(role).some((type) =>
-            prefsMakeSound(data.prefs[type], data.masterEnabled),
+          myEvents.some((type) => prefsMakeSound(data.prefs[type], data.masterEnabled)),
+        );
+        setNeedsSpeech(
+          myEvents.some(
+            (type) =>
+              data.masterEnabled && data.prefs[type].enabled && data.prefs[type].speak,
           ),
         );
 
@@ -204,10 +311,12 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
         // already moved past is still worth a banner, it just must not ring.)
         const fresh: Banner[] = [];
         const played = new Set<AlertEventType>();
+        const spoken = new Set<AlertEventType>();
         for (const alert of data.alerts) {
           if (acked.has(alert.id)) continue;
           const prefs = current?.prefs[alert.event_type] ?? null;
           const master = current?.masterEnabled ?? false;
+          const facts = factsFor(alert);
           if (prefs && master && prefs.enabled) {
             // Once per event type per batch — three orders at once are one
             // announcement, not three sirens.
@@ -215,11 +324,18 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
               playAlertSound(prefs);
               played.add(alert.event_type);
             }
+            if (prefs.speak && !spoken.has(alert.event_type) && facts) {
+              const line = speakStaffAlert(alert.event_type, facts, staffName);
+              if (line && alertSpeechSupported()) {
+                speakAlert(line, { volume: prefs.volume });
+                spoken.add(alert.event_type);
+              }
+            }
             if (prefs.banner) {
               if ("Notification" in window && Notification.permission === "granted") {
                 try {
                   new Notification(alert.title, {
-                    body: `${alert.order_code ?? ""} ${alert.detail ?? ""}`.trim(),
+                    body: `${alert.order_code ?? ""} ${alert.detail ?? alert.customer_name ?? ""}`.trim(),
                     tag: `kb-alert-${alert.id}`,
                   });
                 } catch {
@@ -227,17 +343,25 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
                 }
               }
               const meta = ALERT_EVENT_MAP[alert.event_type];
+              const highlight = alertHighlight(facts);
               fresh.push({
                 id: alert.id,
                 title: alert.title,
                 detail:
                   `${alert.order_code ? `${alert.order_code} · ` : ""}${alert.detail ?? alert.customer_name ?? ""}`.trim(),
                 orderCode: alert.order_code,
-                href: alert.order_code ? `/order/${alert.order_code}` : meta.href,
+                href: focusHrefFor(role, alert.order_code, meta.href),
+                place: highlight.place,
+                payment: highlight.payment,
+                paymentTone: highlight.paymentTone,
               });
             }
           }
-          ringing.set(alert.id, { ...alert, prefs });
+          ringing.set(alert.id, {
+            ...alert,
+            prefs,
+            line: facts ? speakStaffAlert(alert.event_type, facts, staffName) : null,
+          });
         }
 
         // The live set drives the repeating sound: keep what is still waiting
@@ -251,9 +375,11 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
           if (existing) {
             existing.prefs = current?.prefs[alert.event_type] ?? null;
           } else {
+            const facts = factsFor(alert);
             ringing.set(alert.id, {
               ...alert,
               prefs: current?.prefs[alert.event_type] ?? null,
+              line: facts ? speakStaffAlert(alert.event_type, facts, staffName) : null,
             });
           }
         }
@@ -287,20 +413,34 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
     };
     document.addEventListener("visibilitychange", onVisible);
 
-    // The repeat: every five seconds, sound each event type that still has an
-    // order waiting on this desk. It stops on its own when the order is acted
-    // on (the server drops it from `live`) or when the banner is opened.
+    // The repeat: every five seconds, sound (and, if enabled, say) each event
+    // type that still has an order waiting on this desk. It stops on its own
+    // when the order is acted on (the server drops it from `live`) or when the
+    // screen is acknowledged.
     const repeat = window.setInterval(() => {
       const current = prefsRef.current;
       if (!current) return;
       const played = new Set<AlertEventType>();
+      const spoken = new Set<AlertEventType>();
       for (const alert of ringingRef.current.values()) {
         const prefs = alert.prefs;
-        if (!prefs || !prefsMakeSound(prefs, current.masterEnabled)) continue;
-        if (played.has(alert.event_type)) continue;
-        played.add(alert.event_type);
-        playAlertSound(prefs);
+        if (!prefs || !current.masterEnabled || !prefs.enabled) continue;
+        if (!played.has(alert.event_type) && prefsMakeSound(prefs, current.masterEnabled)) {
+          played.add(alert.event_type);
+          playAlertSound(prefs);
+        }
+        if (
+          prefs.speak &&
+          !spoken.has(alert.event_type) &&
+          alert.line &&
+          alertSpeechSupported()
+        ) {
+          spoken.add(alert.event_type);
+          speakAlert(alert.line, { volume: prefs.volume });
+        }
       }
+      // An alert the order has moved past must not keep talking: the live set
+      // is refreshed by the poll above, which has already pruned this map.
     }, REPEAT_MS);
 
     return () => {
@@ -312,6 +452,7 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
       window.removeEventListener("keydown", tryUnlockFromGesture);
       if (refreshTimer.current) window.clearTimeout(refreshTimer.current);
       if (titleRef.current) document.title = titleRef.current;
+      stopAlertSpeech();
     };
     // role is stable for a signed-in screen; router identity is stable too.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -327,7 +468,21 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
           <span className="alert-banner-body">
             <b>{banner.title}</b>
             <span className="tiny">{banner.detail}</span>
-            <span style={{ display: "flex", gap: 8, marginTop: 6 }}>
+            {banner.place || banner.payment ? (
+              <span className="alert-highlights">
+                {banner.place ? (
+                  <span className="alert-chip alert-chip-place">
+                    <Icon name="pin" size={12} /> {banner.place}
+                  </span>
+                ) : null}
+                {banner.payment ? (
+                  <span className={`alert-chip alert-chip-${banner.paymentTone}`}>
+                    <Icon name="cash" size={12} /> {banner.payment}
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
+            <span style={{ display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap" }}>
               <Link
                 href={banner.href}
                 className="btn btn-primary btn-sm"
@@ -338,27 +493,40 @@ export function StaffAlertWatcher({ role }: { role: Role }) {
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                onClick={() => acknowledge(banner.id)}
+                onClick={() => dismissBanner(banner.id)}
+                title="Hide this banner — it keeps sounding until the order is dealt with"
               >
                 Dismiss
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => acknowledge(banner.id)}
+                title="Acknowledge — stops the sound and the banner on this screen"
+              >
+                Acknowledge
               </button>
             </span>
           </span>
         </div>
       ))}
-      {!unlocked && needsSound ? (
+      {!unlocked && (needsSound || needsSpeech) ? (
         <button
           type="button"
           className="alert-enable"
           onClick={() => void enableSound()}
-          title="Browsers only allow sound after a tap. This does not change your alert sound — that is set by the administrator."
+          title="Browsers only allow sound and speech after a tap. This does not change your alert settings — those are set by the administrator."
         >
           <Icon name="bell" size={16} />
           <span>
-            <b>Enable alert sound on this screen</b>
+            <b>
+              Enable {needsSpeech ? "spoken alerts and sound" : "alert sound"} on this screen
+            </b>
             <small>
-              New orders keep sounding here every 5 seconds until they are
-              accepted or opened. Set by your administrator.
+              {needsSpeech
+                ? "New orders are read out loud — customer, location, items and whether the money is already paid — every 5 seconds until they are accepted or opened."
+                : "New orders keep sounding here every 5 seconds until they are accepted or opened."}{" "}
+              Set by your administrator.
             </small>
           </span>
         </button>
