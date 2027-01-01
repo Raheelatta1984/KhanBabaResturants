@@ -6,6 +6,7 @@ import { useState } from "react";
 import { PORTAL_LINKS, ROLE_LABELS, type Role } from "@/lib/auth/core";
 import { activeHref } from "@/lib/nav";
 import { Icon } from "../Icon";
+import { StaffAlertWatcher } from "./StaffAlertWatcher";
 
 export function PortalNav({
   name,
@@ -88,6 +89,9 @@ export function PortalNav({
           </button>
         </div>
       </div>
+      {/* New-order sounds for this login's departments. The sound itself is
+          chosen by an administrator in Master alert setup; this only plays it. */}
+      <StaffAlertWatcher role={role} />
     </header>
   );
 }

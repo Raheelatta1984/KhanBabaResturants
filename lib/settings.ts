@@ -1,5 +1,6 @@
 import { cache as reactCache } from "react";
 import { getDb, type Db } from "./db";
+import { DEFAULT_ALERT_PREFS } from "./alerts";
 
 /** The exact automatic Facebook comment requested for the first claim. */
 export const DEFAULT_COMMUNITY_AUTO_REPLY = "thank you we have got it booked";
@@ -201,6 +202,14 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   music_request_free_allowed: "1", // staff may waive the charge entirely
   music_request_max_minutes: "15", // how long an approved on-demand song may run
   music_pause_during_religious: "1", // never play music over a recitation
+
+  // ---------------------------------------------------------------------------
+  // Staff alert sounds — Master alert setup (administrator only, see
+  // lib/alerts-store.ts). Department defaults are one JSON object keyed by
+  // alert event type; a login's own choices live on its staff row instead.
+  // ---------------------------------------------------------------------------
+  staff_alerts_enabled: "1", // master switch: 0 silences every staff screen
+  staff_alert_defaults: JSON.stringify(DEFAULT_ALERT_PREFS),
 };
 
 /**
