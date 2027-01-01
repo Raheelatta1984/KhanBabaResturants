@@ -26,6 +26,7 @@ import { coordinate, estimateCoordinates } from "./geo";
 import { kitchenLocation } from "./delivery/zones";
 import { consumeStockForOrder } from "./whatsapp/catalog";
 import { recordOrderAlert, readyAlertForChannel } from "./alerts-store";
+import { completeDishBatch, startDishBatch } from "./production";
 
 export class OrderError extends Error {
   status: number;
@@ -921,6 +922,25 @@ export async function setItemPrepState(
     itemId,
   ]);
 
+  // Preparation is production. Starting an item opens a production run for the
+  // dish — its recipe's materials are drawn down and costed — and finishing it
+  // closes that run, so every dish plated in the kitchen is accounted for in
+  // the production section without the chief keying anything in twice.
+  if (state === "preparing") {
+    await startDishBatch(db, {
+      orderId,
+      orderItemId: itemId,
+      orderCode: order.code,
+      itemName: `${item.name}${item.variant_label ? ` — ${item.variant_label}` : ""}`,
+      menuItemId: item.item_id,
+      qty: item.qty,
+      actor,
+      notes: `Kitchen started ${order.code}`,
+    });
+  } else if (state === "ready") {
+    await completeDishBatch(db, itemId, actor);
+  }
+
   if (order.status === "confirmed") {
     await db.query(
       "UPDATE orders SET status = 'preparing', kitchen_started_at = COALESCE(kitchen_started_at, now()), updated_at = now() WHERE id = $1",
@@ -949,6 +969,15 @@ export async function setItemPrepState(
       `${item.name} (${item.variant_label}) is ready — ${readyCount}/${items.length} items complete`,
       actor,
     );
+    // A dine-in or table order goes out dish by dish: the counter is told the
+    // moment one is plated so it can be carried to the table, rather than
+    // waiting for the whole ticket. Delivery and click & collect are packed
+    // together and announced once, when the ticket is bumped.
+    if (order.channel === "table" || order.channel === "dine_in") {
+      await recordOrderAlert(db, "ready_to_serve", order, {
+        detail: `${item.name}${item.variant_label ? ` (${item.variant_label})` : ""} — dish ready to serve to ${order.customer_name}.`,
+      });
+    }
   } else if (state === "preparing") {
     await addEvent(
       db,
@@ -975,6 +1004,14 @@ export async function markOrderReady(
   await db.query(
     "UPDATE order_items SET prep_state = 'ready' WHERE order_id = $1",
     [orderId],
+  );
+  // …and its production run is closed with it, so the production list never
+  // shows a dish that has already left the pass.
+  await db.query(
+    `UPDATE production_batches
+        SET status = 'completed', completed_at = now(), notes = COALESCE(notes, $2)
+      WHERE order_id = $1 AND kind = 'dish' AND status = 'in_progress'`,
+    [orderId, `Bumped by ${actor}`],
   );
 
   const nextStatus: OrderStatus =

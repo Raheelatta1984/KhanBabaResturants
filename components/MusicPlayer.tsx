@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
+import { musicEmbedAllowed, musicEmbedUrl, musicLinkKind, parseYouTubeId } from "@/lib/music-links";
 
 type Snapshot = {
   enabled: boolean;
@@ -49,6 +50,17 @@ export function MusicPlayer() {
   const [open, setOpen] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const youtubePlayer = useRef<{
+    getPlayerState?: () => number;
+    seekTo?: (seconds: number, allowSeekAhead: boolean) => void;
+    playVideo?: () => void;
+    pauseVideo?: () => void;
+    setVolume?: (volume: number) => void;
+    getCurrentTime?: () => number;
+    destroy?: () => void;
+  } | null>(null);
+  const adSkippedFor = useRef("");
+  const [adState, setAdState] = useState<"none" | "playing" | "skipped">("none");
 
   const hidden =
     pathname.startsWith("/admin") ||
@@ -109,6 +121,11 @@ export function MusicPlayer() {
     !muted &&
     wanted;
 
+  const track = snapshot?.track ?? null;
+  const linkKind = track ? musicLinkKind(track.url) : null;
+  const youtubeId = track ? (track.youtubeId ?? parseYouTubeId(track.url)) : null;
+  const embedUrl = track && linkKind === "embed" ? musicEmbedUrl(track.url) : null;
+
   // Audio element playback (mp3 / wav / ogg).
   useEffect(() => {
     const audio = audioRef.current;
@@ -122,19 +139,118 @@ export function MusicPlayer() {
     }
   }, [shouldSound, snapshot?.track?.url, snapshot?.track?.provider, volume]);
 
-  // YouTube embed playback (the room may run a qawwali from YouTube).
+  // YouTube: a small video window, driven through the IFrame API so the ad can
+  // be seen and skipped. A hidden 1×1 frame cannot read the player state, and
+  // without the player state an ad is indistinguishable from the song.
   useEffect(() => {
-    const frame = frameRef.current;
-    if (!frame || snapshot?.track?.provider !== "youtube") return;
-    const send = (func: string, args: unknown[] = []) =>
-      frame.contentWindow?.postMessage(
-        JSON.stringify({ event: "command", func, args }),
-        "https://www.youtube.com",
-      );
-    send("setVolume", [volume]);
-    if (shouldSound) send("playVideo");
-    else send("pauseVideo");
-  }, [shouldSound, volume, snapshot?.track?.url, snapshot?.track?.provider]);
+    if (linkKind !== "youtube" || !youtubeId) return;
+    let cancelled = false;
+    const win = window as unknown as {
+      YT?: {
+        Player: new (el: HTMLElement, options: Record<string, unknown>) => typeof youtubePlayer.current;
+      };
+      onYouTubeIframeAPIReady?: () => void;
+    };
+    const boot = () => {
+      if (cancelled || !win.YT || !frameRef.current) return;
+      youtubePlayer.current?.destroy?.();
+      youtubePlayer.current = new win.YT.Player(frameRef.current, {
+        videoId: youtubeId,
+        playerVars: {
+          autoplay: 1,
+          controls: 0,
+          modestbranding: 1,
+          rel: 0,
+          playsinline: 1,
+          iv_load_policy: 3,
+          disablekb: 1,
+          loop: 1,
+          playlist: youtubeId,
+        },
+        events: {
+          onReady: (event: { target: typeof youtubePlayer.current }) => {
+            event.target?.setVolume?.(volume);
+            if (shouldSound) event.target?.playVideo?.();
+            else event.target?.pauseVideo?.();
+          },
+        },
+      });
+    };
+    if (win.YT?.Player) boot();
+    else if (document.querySelector("script[data-yt-api]")) win.onYouTubeIframeAPIReady = boot;
+    else {
+      const script = document.createElement("script");
+      script.src = "https://www.youtube.com/iframe_api";
+      script.async = true;
+      script.dataset.ytApi = "1";
+      win.onYouTubeIframeAPIReady = boot;
+      document.head.appendChild(script);
+    }
+    return () => {
+      cancelled = true;
+      youtubePlayer.current?.destroy?.();
+      youtubePlayer.current = null;
+    };
+    // Rebuilt only when the video itself changes.
+  }, [linkKind, youtubeId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const player = youtubePlayer.current;
+    if (!player || linkKind !== "youtube") return;
+    player.setVolume?.(volume);
+    if (shouldSound) player.playVideo?.();
+    else player.pauseVideo?.();
+  }, [shouldSound, volume, linkKind]);
+
+  /**
+   * Skip the ad the moment it is detected.
+   *
+   * YouTube reports an ad as ordinary playback inside the same player and does
+   * not say so through the IFrame API. What it cannot hide is the clock: during
+   * an ad the player state is PLAYING while the current time stops advancing or
+   * snaps back to zero. So while we believe the song is playing we sample the
+   * clock every 1.2 s; two identical readings is an ad, and we seek past it and
+   * restart — which drops a pre-roll. The moment the clock moves again, the ad is
+   * over and the song is playing.
+   */
+  useEffect(() => {
+    if (linkKind !== "youtube" || !shouldSound) {
+      setAdState("none");
+      return;
+    }
+    let last = -1;
+    let stalled = 0;
+    const timer = window.setInterval(() => {
+      const player = youtubePlayer.current;
+      if (!player?.getCurrentTime) return;
+      const state = player.getPlayerState?.();
+      if (state !== 1 && state !== 3) return;
+      const current = player.getCurrentTime();
+      if (last >= 0 && Math.abs(current - last) < 0.15) stalled += 1;
+      else {
+        stalled = 0;
+        if (adState !== "none") setAdState("none");
+      }
+      last = current;
+      if (stalled >= 2) {
+        setAdState("playing");
+        const key = track?.url ?? "";
+        if (adSkippedFor.current !== key) {
+          adSkippedFor.current = key;
+          player.seekTo?.(current + 1, true);
+          player.playVideo?.();
+          setAdState("skipped");
+          window.setTimeout(() => setAdState("none"), 4000);
+        }
+      }
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [linkKind, shouldSound, track?.url]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    adSkippedFor.current = "";
+    setAdState("none");
+  }, [track?.url]);
 
   if (hidden || !snapshot?.enabled || !snapshot.track) return null;
 
@@ -148,15 +264,27 @@ export function MusicPlayer() {
       {snapshot.track.provider === "audio" && snapshot.track.url ? (
         <audio ref={audioRef} src={snapshot.track.url} loop preload="none" />
       ) : null}
-      {snapshot.track.provider === "youtube" && snapshot.track.youtubeId && shouldSound ? (
+      {linkKind === "youtube" && youtubeId ? (
+        <div className="music-video" aria-label="Music video">
+          <iframe
+            ref={frameRef}
+            title={snapshot.track.title}
+            src={`https://www.youtube.com/embed/${youtubeId}?enablejsapi=1&autoplay=0&controls=0&modestbranding=1&playsinline=1&rel=0&iv_load_policy=3`}
+            allow="autoplay; encrypted-media; picture-in-picture"
+            style={{ width: "100%", height: "100%", border: 0, display: "block" }}
+          />
+          {adState !== "none" ? (
+            <span className="music-video-ad">Ad skipped</span>
+          ) : null}
+        </div>
+      ) : null}
+      {linkKind === "embed" && track && embedUrl && musicEmbedAllowed(track.url) ? (
         <iframe
-          ref={frameRef}
-          title={snapshot.track.title}
-          src={`https://www.youtube-nocookie.com/embed/${snapshot.track.youtubeId}?enablejsapi=1&autoplay=1&controls=0&loop=1&playlist=${snapshot.track.youtubeId}&playsinline=1`}
-          allow="autoplay; encrypted-media"
-          style={{ width: 1, height: 1, border: 0, position: "absolute", opacity: 0, pointerEvents: "none" }}
-          tabIndex={-1}
-          aria-hidden="true"
+          key={embedUrl}
+          title={track.title}
+          className="music-embed"
+          src={embedUrl}
+          allow="autoplay; encrypted-media; fullscreen"
         />
       ) : null}
 

@@ -311,6 +311,7 @@ export async function recordOrderAlert(
   db: Db,
   eventType: AlertEventType,
   order: AlertOrderRef,
+  options: { detail?: string } = {},
 ): Promise<void> {
   try {
     const meta = ALERT_EVENT_MAP[eventType];
@@ -332,6 +333,7 @@ export async function recordOrderAlert(
             : eventType === "collection_ready"
               ? `${order.code} is ready for collection at the counter.`
               : `${order.code} is ready to serve to ${order.customer_name}.`;
+    const spokenDetail = options.detail?.trim() || detail;
     let speech: string | null;
     try {
       speech = JSON.stringify(await loadSpokenFacts(db, order));
@@ -350,7 +352,7 @@ export async function recordOrderAlert(
         order.channel,
         order.customer_name,
         meta.label,
-        detail,
+        spokenDetail,
         speech,
       ],
     );

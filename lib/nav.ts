@@ -81,6 +81,7 @@ export const ADMIN_NAV: NavGroup[] = [
     note: "Cost and stock.",
     links: [
       { href: "/admin/production", label: "Production & costing", blurb: "Materials, recipes, batches and cost postings.", icon: "box" },
+      { href: "/admin/procurement", label: "Procurement", blurb: "Raw material master, stock on hand, vendors, vendor payments and purchase orders.", icon: "truck" },
     ],
   },
   {

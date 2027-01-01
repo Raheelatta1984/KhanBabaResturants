@@ -12,6 +12,8 @@ import { cogsTotals, lowStockMaterials } from "@/lib/production";
 import { minutesSince } from "@/lib/time";
 import { money } from "@/lib/money";
 import { PortalNav } from "@/components/portal/PortalNav";
+import { openProductionRuns } from "@/lib/production";
+import { PurchaseSuggestionsPanel } from "@/components/portal/PurchaseSuggestionsPanel";
 import { AutoRefresh } from "@/components/portal/AutoRefresh";
 import { OpsButton } from "@/components/portal/OpsButton";
 import { StartBatchForm } from "@/components/portal/StartBatchForm";
@@ -21,14 +23,24 @@ import { buildLabel } from "@/lib/build";
 
 export const dynamic = "force-dynamic";
 
+type TicketRecipe = {
+  menu_item_id: number | null;
+  recipe_name: string;
+  prep_minutes: number;
+  notes: string | null;
+  lines: { id: number; qty: number; unit: string | null; material_name: string }[];
+};
+
 function Ticket({
   order,
   items,
   focus,
+  recipes,
 }: {
   order: OrderRow;
   items: OrderItemRow[];
   focus: string;
+  recipes: Map<number, TicketRecipe>;
 }) {
   const readyCount = items.filter((item) => item.prep_state === "ready").length;
   const elapsed = minutesSince(
@@ -134,6 +146,36 @@ function Ticket({
                 {item.notes}
               </div>
             ) : null}
+            {item.item_id && recipes.get(item.item_id) ? (
+              <details
+                className="recipe-steps"
+                style={{ paddingLeft: 26, marginTop: 4 }}
+              >
+                <summary
+                  className="tiny"
+                  style={{ cursor: "pointer", color: "var(--muted)" }}
+                >
+                  Recipe steps ·{" "}
+                  {recipes.get(item.item_id)!.prep_minutes} min ·{" "}
+                  {recipes.get(item.item_id)!.lines.length} material(s)
+                </summary>
+                <div className="tiny" style={{ marginTop: 4 }}>
+                  <b>{recipes.get(item.item_id)!.recipe_name}</b>
+                  <ol style={{ margin: "4px 0 0 16px", paddingLeft: 12 }}>
+                    {recipes.get(item.item_id)!.lines.map((line) => (
+                      <li key={line.id}>
+                        {line.qty} {line.unit ?? ""} {line.material_name}
+                      </li>
+                    ))}
+                  </ol>
+                  {recipes.get(item.item_id)!.notes ? (
+                    <div className="muted" style={{ marginTop: 4 }}>
+                      {recipes.get(item.item_id)!.notes}
+                    </div>
+                  ) : null}
+                </div>
+              </details>
+            ) : null}
           </div>
         ))}
       </div>
@@ -182,7 +224,7 @@ export default async function KitchenPage({
   const { focus } = await searchParams;
   const db = await getDb();
 
-  const [queued, cooking, packed, recipes, batches, cogs, lowStock] =
+  const [queued, cooking, packed, recipes, batches, cogs, lowStock, dishRecipes, runs] =
     await Promise.all([
       listOrders(db, { status: ["confirmed"], limit: 30 }),
       listOrders(db, { status: ["preparing"], limit: 30 }),
@@ -210,7 +252,53 @@ export default async function KitchenPage({
       ),
       cogsTotals(db, 1),
       lowStockMaterials(db, 4),
+      db.query<{
+        id: number;
+        recipe_id: number;
+        menu_item_id: number | null;
+        name: string;
+        prep_minutes: number;
+        notes: string | null;
+      }>(
+        `SELECT r.id, r.id AS recipe_id, r.menu_item_id, r.name, r.prep_minutes, r.notes
+           FROM recipes r
+          WHERE r.active AND r.menu_item_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM recipe_lines rl WHERE rl.recipe_id = r.id)
+          ORDER BY r.id`,
+      ),
+      openProductionRuns(db, 30),
     ]);
+
+  // Recipe lines for every dish on the kitchen display — the steps the chief
+  // reads, and the same lines the production section draws from stock.
+  const recipeLines = await db.query<{
+    id: number;
+    recipe_id: number;
+    qty: number;
+    unit: string | null;
+    material_name: string;
+  }>(
+    `SELECT rl.id, rl.recipe_id, rl.qty, rl.unit, m.name AS material_name
+       FROM recipe_lines rl JOIN materials m ON m.id = rl.material_id
+      ORDER BY rl.id`,
+  );
+  const linesByRecipe = new Map<number, typeof recipeLines>();
+  for (const line of recipeLines) {
+    const list = linesByRecipe.get(line.recipe_id) ?? [];
+    list.push(line);
+    linesByRecipe.set(line.recipe_id, list);
+  }
+  const recipesByMenuItem = new Map<number, TicketRecipe>();
+  for (const recipe of dishRecipes) {
+    if (!recipe.menu_item_id || recipesByMenuItem.has(recipe.menu_item_id)) continue;
+    recipesByMenuItem.set(recipe.menu_item_id, {
+      menu_item_id: recipe.menu_item_id,
+      recipe_name: recipe.name,
+      prep_minutes: recipe.prep_minutes,
+      notes: recipe.notes,
+      lines: linesByRecipe.get(recipe.id) ?? [],
+    });
+  }
 
   const columns = [
     {
@@ -292,11 +380,81 @@ export default async function KitchenPage({
                     order={order}
                     items={ticketItems.get(order.id) ?? []}
                     focus={focus ?? ""}
+                    recipes={recipesByMenuItem}
                   />
                 ))
               )}
             </section>
           ))}
+        </div>
+
+        <div className="panel" style={{ marginTop: 24 }}>
+          <div className="panel-head">
+            <div>
+              <h3>
+                <Icon name="flame" size={16} /> In production now
+              </h3>
+              <span className="tiny muted">
+                Every dish the chief starts on a ticket lands here by itself, and
+                closes itself when the item is marked done. Materials are drawn
+                from stock as it opens.
+              </span>
+            </div>
+            <span className="badge badge-amber">{runs.length} open</span>
+          </div>
+          {runs.length === 0 ? (
+            <p className="small muted">
+              Nothing in production. Start an item on a ticket and it appears here.
+            </p>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Run</th>
+                    <th>Dish / recipe</th>
+                    <th>For</th>
+                    <th>Qty</th>
+                    <th>Started</th>
+                    <th>Cost so far</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {runs.map((run) => (
+                    <tr key={run.id}>
+                      <td>
+                        <b className="small">{run.ref}</b>
+                        <div className="tiny muted">
+                          {run.kind === "dish" ? "Dish" : "Prep run"}
+                        </div>
+                      </td>
+                      <td className="small">
+                        {run.item_name ?? run.recipe_name}
+                        {run.item_name && run.item_name !== run.recipe_name ? (
+                          <div className="tiny muted">{run.recipe_name}</div>
+                        ) : null}
+                      </td>
+                      <td className="tiny">
+                        {run.order_code ? (
+                          <Link
+                            href={`/kitchen?focus=${run.order_code}`}
+                            style={{ color: "var(--accent)" }}
+                          >
+                            {run.order_code}
+                          </Link>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td className="tiny">{run.planned_qty}</td>
+                      <td className="tiny">{minutesSince(run.started_at)} min ago</td>
+                      <td className="tiny">{money(run.total_cost_cents)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
         <div className="panel" style={{ marginTop: 24 }}>
@@ -409,6 +567,8 @@ export default async function KitchenPage({
             then hits 85% when the ticket is bumped.
           </span>
         </div>
+
+        <PurchaseSuggestionsPanel role={session.role} />
       </main>
     </div>
   );
