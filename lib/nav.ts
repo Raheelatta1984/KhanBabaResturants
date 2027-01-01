@@ -92,6 +92,7 @@ export const ADMIN_NAV: NavGroup[] = [
       { href: "/admin/promotions", label: "Promotions", blurb: "Customer codes and driver rewards, with caps.", icon: "sparkle" },
       { href: "/admin/delivery", label: "Delivery & payments", blurb: "Zones, partners, markup, Stripe and PayPal credentials.", icon: "truck" },
       { href: "/admin/integrations", label: "Integrations (Square POS)", blurb: "The detached Square POS bridge and partner status.", icon: "layers" },
+      { href: "/admin/alerts", label: "Master alert setup", blurb: "The sound each desk hears for new orders, kitchen tickets, deliveries and click & collect. Administrator only.", icon: "bell" },
       { href: "/admin/tables", label: "Tables & QR codes", blurb: "Table ordering links for the room, printable QR posters.", icon: "table" },
       { href: "/admin/staff", label: "Users & access", blurb: "Staff roles, customer logins, go-live checklist.", icon: "user" },
     ],

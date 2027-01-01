@@ -25,6 +25,7 @@ import { trackingSnapshot, settleDriverJob } from "./drivers";
 import { coordinate, estimateCoordinates } from "./geo";
 import { kitchenLocation } from "./delivery/zones";
 import { consumeStockForOrder } from "./whatsapp/catalog";
+import { recordOrderAlert, readyAlertForChannel } from "./alerts-store";
 
 export class OrderError extends Error {
   status: number;
@@ -823,6 +824,10 @@ export async function createOrder(
   }
 
   const order = (await getOrderById(db, orderId))!;
+  // The ticket has landed on the counter's desk: feed the staff alert sound
+  // the administrator chose for new counter orders (lib/alerts-store.ts).
+  // Every channel — web, WhatsApp, table — arrives here as pending_confirm.
+  await recordOrderAlert(db, "counter_new_order", order);
   return {
     order,
     items: await getOrderItems(db, orderId),
@@ -872,6 +877,9 @@ export async function confirmOrder(
     actor,
     20,
   );
+  // Forwarding the ticket is the kitchen's cue: their screens sound the
+  // kitchen-new-ticket alert the administrator configured for that desk.
+  await recordOrderAlert(db, "kitchen_new_ticket", order);
   // Central inventory: the accepted ticket is what takes stock off the shelf.
   // Idempotent per order (see consumeStockForOrder), so a double click cannot
   // count the same biryani twice.
@@ -988,6 +996,9 @@ export async function markOrderReady(
     actor,
     progress,
   );
+  // Packed: the next desk hears it — delivery desk for a courier run,
+  // click & collect for a pickup, the counter for a dine-in dish to serve.
+  await recordOrderAlert(db, readyAlertForChannel(order.channel), order);
   return (await getOrderById(db, orderId))!;
 }
 

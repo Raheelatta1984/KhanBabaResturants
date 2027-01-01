@@ -3592,6 +3592,214 @@ async function main() {
     survivors,
   );
 
+  // -------------------------------------------------------------------------
+  // Staff alert sounds (Master alert setup)
+  // -------------------------------------------------------------------------
+  section("Staff alert sounds — department defaults, admin gate, hand-off feed");
+  const alertsPure = await import("../lib/alerts");
+  const alertsStore = await import("../lib/alerts-store");
+  const {
+    DEFAULT_ALERT_PREFS,
+    departmentsForRole,
+    eventTypesForRole,
+    normalizeAlertPrefs,
+    readyEventForChannel,
+  } = alertsPure;
+  const {
+    AlertError,
+    getDepartmentAlertDefaults,
+    latestAlertId,
+    listAlertsSince,
+    resolveStaffAlertPrefs,
+    setDepartmentAlertDefaults,
+    setStaffAlertOverride,
+    readyAlertForChannel,
+  } = alertsStore;
+
+  check(
+    "each desk starts on a different sound (counter bell, kitchen urgent, delivery melodic, click & collect soft)",
+    DEFAULT_ALERT_PREFS.counter_new_order.sound === "bell" &&
+      DEFAULT_ALERT_PREFS.kitchen_new_ticket.sound === "urgent" &&
+      DEFAULT_ALERT_PREFS.delivery_ready.sound === "melodic" &&
+      DEFAULT_ALERT_PREFS.collection_ready.sound === "soft-chime",
+    DEFAULT_ALERT_PREFS,
+  );
+  check(
+    "a kitchen login may only hear kitchen tickets",
+    eventTypesForRole("kitchen").join() === "kitchen_new_ticket" &&
+      departmentsForRole("kitchen").join() === "kitchen",
+  );
+  check(
+    "counter hears new orders + click & collect, delivery hears courier runs + click & collect",
+    departmentsForRole("counter").join() === "counter,click_collect" &&
+      departmentsForRole("delivery").join() === "delivery,click_collect" &&
+      !departmentsForRole("counter").includes("kitchen"),
+  );
+  const clamped = normalizeAlertPrefs(
+    { enabled: true, sound: "carrier-pigeon", volume: 999, repeat: 9, banner: true },
+    DEFAULT_ALERT_PREFS.counter_new_order,
+  );
+  check(
+    "untrusted prefs are clamped (volume ≤100, repeat ≤3, unknown sound falls back)",
+    clamped.volume === 100 && clamped.repeat === 3 && clamped.sound === "bell",
+    clamped,
+  );
+  check(
+    "the ready moment is differentiated by channel",
+    readyEventForChannel("delivery") === "delivery_ready" &&
+      readyEventForChannel("pickup") === "collection_ready" &&
+      readyEventForChannel("table") === "ready_to_serve" &&
+      readyAlertForChannel("delivery") === "delivery_ready",
+  );
+
+  const alertAdmin = await db.one<{ id: number; role: "admin" }>(
+    "SELECT id, role FROM staff WHERE role = 'admin' ORDER BY id LIMIT 1",
+  );
+  const alertKitchen = await db.one<{ id: number; role: "kitchen" }>(
+    "SELECT id, role FROM staff WHERE role = 'kitchen' ORDER BY id LIMIT 1",
+  );
+  check("a kitchen login exists to test the admin gate against", Boolean(alertKitchen?.id));
+
+  // Only an administrator may change alert setup — the kitchen login whose
+  // screen would play the sound is refused, and nothing is written.
+  let kitchenDenied = false;
+  try {
+    await setDepartmentAlertDefaults(db, alertKitchen, {
+      ...DEFAULT_ALERT_PREFS,
+      kitchen_new_ticket: { enabled: true, sound: "soft-chime", volume: 10, repeat: 1, banner: true },
+    });
+  } catch (error) {
+    kitchenDenied = error instanceof AlertError && error.status === 403;
+  }
+  check("kitchen staff cannot change their own alert sound (403)", kitchenDenied);
+  const afterDenied = await getDepartmentAlertDefaults(db);
+  check(
+    "a denied change writes nothing",
+    afterDenied.kitchen_new_ticket.sound === DEFAULT_ALERT_PREFS.kitchen_new_ticket.sound,
+    afterDenied.kitchen_new_ticket,
+  );
+  let kitchenOverrideDenied = false;
+  try {
+    await setStaffAlertOverride(db, alertKitchen, alertKitchen.id, {
+      kitchen_new_ticket: { enabled: false, sound: "off", volume: 0, repeat: 1, banner: true },
+    });
+  } catch (error) {
+    kitchenOverrideDenied = error instanceof AlertError && error.status === 403;
+  }
+  check("kitchen staff cannot set even their own per-login override (403)", kitchenOverrideDenied);
+
+  // The administrator sets a department default, then one login's override on top.
+  const savedDefaults = await setDepartmentAlertDefaults(db, alertAdmin, {
+    ...DEFAULT_ALERT_PREFS,
+    counter_new_order: { enabled: true, sound: "melodic", volume: 70, repeat: 2, banner: true },
+  });
+  check(
+    "an administrator's department default is stored",
+    savedDefaults.counter_new_order.sound === "melodic" &&
+      savedDefaults.counter_new_order.repeat === 2,
+    savedDefaults.counter_new_order,
+  );
+  const resolvedForKitchen = await resolveStaffAlertPrefs(db, alertKitchen);
+  check(
+    "a login with no override inherits its department default",
+    resolvedForKitchen.prefs.kitchen_new_ticket.sound ===
+      DEFAULT_ALERT_PREFS.kitchen_new_ticket.sound &&
+      typeof resolvedForKitchen.masterEnabled === "boolean",
+    resolvedForKitchen.prefs.kitchen_new_ticket,
+  );
+  await setStaffAlertOverride(db, alertAdmin, alertKitchen.id, {
+    kitchen_new_ticket: { enabled: true, sound: "bell", volume: 40, repeat: 1, banner: false },
+  });
+  const overridden = await resolveStaffAlertPrefs(db, alertKitchen);
+  check(
+    "a per-login override beats the department default for that login only",
+    overridden.prefs.kitchen_new_ticket.sound === "bell" &&
+      overridden.prefs.kitchen_new_ticket.volume === 40 &&
+      overridden.override.kitchen_new_ticket?.sound === "bell",
+    overridden.prefs.kitchen_new_ticket,
+  );
+  await setStaffAlertOverride(db, alertAdmin, alertKitchen.id, null);
+  const cleared = await resolveStaffAlertPrefs(db, alertKitchen);
+  check(
+    "clearing the override hands the login back to its department default",
+    cleared.prefs.kitchen_new_ticket.sound ===
+      DEFAULT_ALERT_PREFS.kitchen_new_ticket.sound,
+    cleared.prefs.kitchen_new_ticket,
+  );
+  await setDepartmentAlertDefaults(db, alertAdmin, DEFAULT_ALERT_PREFS);
+
+  // The hand-offs themselves write the feed: placed -> counter, accepted ->
+  // kitchen, pickup packed -> click & collect, delivery packed -> delivery.
+  const alertPickup = await createOrder(db, {
+    channel: "pickup",
+    customerName: "Alert Pickup",
+    phone: "0400000001",
+    paymentMethod: "counter",
+    items: [{ itemId: items[0].id, variantId: items[0].variants[0].id, qty: 1 }],
+  });
+  const counterFeed1 = await listAlertsSince(db, "counter", 0, 50);
+  check(
+    "placing an order feeds the counter desk (and only the counter desk)",
+    counterFeed1.some(
+      (a) => a.event_type === "counter_new_order" && a.order_code === alertPickup.order.code,
+    ) &&
+      !(await listAlertsSince(db, "kitchen", 0, 50)).some(
+        (a) => a.order_code === alertPickup.order.code,
+      ),
+    counterFeed1.map((a) => a.event_type),
+  );
+  const kitchenBaseline = await latestAlertId(db, "kitchen");
+  await confirmOrder(db, alertPickup.order.id, "Counter Tester");
+  const kitchenFeed = await listAlertsSince(db, "kitchen", kitchenBaseline, 50);
+  check(
+    "counter accepting forwards the ticket to the kitchen feed",
+    kitchenFeed.some(
+      (a) => a.event_type === "kitchen_new_ticket" && a.order_code === alertPickup.order.code,
+    ),
+    kitchenFeed.map((a) => a.event_type),
+  );
+  await markOrderReady(db, alertPickup.order.id, "Chef Tester");
+  const counterFeed2 = await listAlertsSince(db, "counter", 0, 50);
+  check(
+    "a packed pickup feeds click & collect (counter hears collection_ready)",
+    counterFeed2.some(
+      (a) => a.event_type === "collection_ready" && a.order_code === alertPickup.order.code,
+    ),
+  );
+
+  const alertDelivery = await createOrder(db, {
+    channel: "delivery",
+    customerName: "Alert Delivery",
+    phone: "0411111112",
+    address: "7 Bulolo Drive",
+    suburb: "Whalan",
+    postcode: "2770",
+    paymentMethod: "online",
+    items: [{ itemId: items[0].id, variantId: items[0].variants[0].id, qty: 3 }],
+  });
+  await confirmOrder(db, alertDelivery.order.id, "Counter Tester");
+  await markOrderReady(db, alertDelivery.order.id, "Chef Tester");
+  const deliveryFeed = await listAlertsSince(db, "delivery", 0, 50);
+  const counterFeed3 = await listAlertsSince(db, "counter", 0, 50);
+  check(
+    "a packed delivery feeds the delivery desk, not the counter queue",
+    deliveryFeed.some(
+      (a) => a.event_type === "delivery_ready" && a.order_code === alertDelivery.order.code,
+    ) &&
+      !counterFeed3.some(
+        (a) => a.event_type === "delivery_ready" && a.order_code === alertDelivery.order.code,
+      ),
+    deliveryFeed.filter((a) => a.order_code === alertDelivery.order.code).map((a) => a.event_type),
+  );
+  check(
+    "every staff screen mounts the watcher and only the admin API writes settings",
+    /StaffAlertWatcher/.test(read("components/portal/PortalNav.tsx")) &&
+      /actor\.role !== "admin"/.test(read("lib/alerts-store.ts")) &&
+      /setDepartmentAlertDefaults\(db, session/.test(read("app/api/ops/alerts/route.ts")) &&
+      /getApiSession\(ALL_ROLES\)/.test(read("app/api/ops/alerts/route.ts")) &&
+      /baseline/.test(read("components/portal/StaffAlertWatcher.tsx")),
+  );
+
   // --- the tables are closed to Supabase's public Data API
   const rls = await db.query<{ relname: string; relrowsecurity: boolean }>(
     "SELECT relname, relrowsecurity FROM pg_class WHERE relname IN ('action_logs','operation_logs') ORDER BY relname",

@@ -105,5 +105,15 @@ export const RELEASE_NOTES: BundledReleaseNote[] = [
       "category": "ops",
       "version": "3.8.1"
     }
+  },
+  {
+    "prNumber": 31,
+    "note": {
+      "title": "New orders now ring at the right desk",
+      "summary": "When a customer places an order the counter screen sounds an alert; when the counter sends it to the kitchen, the kitchen display sounds its own. Packed deliveries ring at the delivery desk and click & collect pickups ring at collection — each with a different sound set by the administrator.",
+      "body": "Master alert setup (Admin → Master alert setup, administrator only) chooses the sound, volume and repeats for each department and type of request, with an optional different choice for an individual staff login. Counter and kitchen staff hear and can preview their sound, but only an administrator can change it. Tap 'Enable alert sound' once on a staff screen so the browser allows the sound.",
+      "category": "portal",
+      "version": "3.9.0"
+    }
   }
 ];
