@@ -8,6 +8,7 @@ import { getSettings, settingValue } from "@/lib/settings";
 import { money } from "@/lib/money";
 import { ActionForm } from "./ActionForm";
 import { MusicControls } from "./MusicControls";
+import { VenuePlayer } from "./VenuePlayer";
 import { MusicRequests } from "./MusicRequests";
 import { OpsButton } from "./OpsButton";
 import { Icon } from "../Icon";
@@ -77,6 +78,10 @@ export async function MusicStudio({ showLibrary = true }: { showLibrary?: boolea
           </b>
           <small>{money(suggested)} suggested charge now</small>
         </div>
+      </div>
+
+      <div style={{ marginTop: 18 }}>
+        <VenuePlayer />
       </div>
 
       <div className="grid grid-2" style={{ marginTop: 18, alignItems: "start" }}>

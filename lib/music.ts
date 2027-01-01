@@ -812,7 +812,10 @@ export async function approveMusicRequest(
     await db.query("UPDATE music_requests SET charge_posted_at = now() WHERE id = $1", [id]);
   }
 
-  if (input.playNow) {
+  // An approved request plays. The counter can still tick "Play now" off when
+  // it wants the song queued rather than started, but the default is to start
+  // it on the room's speakers the moment it is approved.
+  if (input.playNow !== false) {
     await playCollection(db, actor, { collectionId: collection.id, trackId: track.id });
   }
 

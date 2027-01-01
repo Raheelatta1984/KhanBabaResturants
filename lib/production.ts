@@ -119,6 +119,12 @@ export type BatchSummary = {
   started_at: string;
   completed_at: string | null;
   notes: string | null;
+  /** 'production' = a standing prep run; 'dish' = one portion for a ticket. */
+  kind: string;
+  order_id: number | null;
+  order_item_id: number | null;
+  order_code: string | null;
+  item_name: string | null;
 };
 
 /** Start a production run (naan, roti, curry base…) without consuming stock yet. */
@@ -261,6 +267,231 @@ export async function cogsTotals(db: Db, days = 1) {
     `SELECT COALESCE(SUM(amount_cents), 0) AS cost_cents, COUNT(DISTINCT batch_id) AS batches
      FROM cost_postings WHERE posted_at >= now() - $1::interval`,
     [`${days} days`],
+  );
+}
+
+/** The recipe that makes a given menu dish, if the dish has one. */
+export async function recipeForMenuItem(
+  db: Db,
+  menuItemId: number,
+): Promise<Recipe | null> {
+  return db.maybeOne<Recipe>(
+    `SELECT r.* FROM recipes r
+      WHERE r.active AND r.menu_item_id = $1
+        AND EXISTS (SELECT 1 FROM recipe_lines rl WHERE rl.recipe_id = r.id)
+      ORDER BY r.id LIMIT 1`,
+    [menuItemId],
+  );
+}
+
+/**
+ * Open a production run for one line of a kitchen ticket.
+ *
+ * Called the moment the chief taps Start on a ticket item: the dish's recipe
+ * becomes a batch of its own, the materials are drawn down and costed, and the
+ * dish appears in the production list without anybody having to key it in.
+ * Idempotent per order line — the existing open batch is returned if there is
+ * one, so a double-tap cannot double-count the ingredients.
+ */
+export async function startDishBatch(
+  db: Db,
+  input: {
+    orderId: number;
+    orderItemId: number;
+    orderCode?: string | null;
+    itemName: string;
+    menuItemId?: number | null;
+    qty?: number;
+    actor: string;
+    notes?: string | null;
+  },
+): Promise<{ batch: BatchSummary; consumed: DishConsumption[] } | null> {
+  const existing = await db.maybeOne<BatchSummary>(
+    `SELECT b.*, r.name AS recipe_name FROM production_batches b
+       JOIN recipes r ON r.id = b.recipe_id
+      WHERE b.order_item_id = $1 AND b.status = 'in_progress'
+      ORDER BY b.id DESC LIMIT 1`,
+    [input.orderItemId],
+  );
+  if (existing) return { batch: existing, consumed: [] };
+
+  let recipe: Recipe | null = null;
+  if (input.menuItemId) recipe = await recipeForMenuItem(db, input.menuItemId);
+  if (!recipe) {
+    // Fall back to a recipe named after the dish — some kitchens name the
+    // recipe exactly as the dish, without linking the menu row.
+    recipe = await db.maybeOne<Recipe>(
+      `SELECT r.* FROM recipes r
+        WHERE r.active AND lower(r.name) LIKE '%' || lower($1) || '%'
+          AND EXISTS (SELECT 1 FROM recipe_lines rl WHERE rl.recipe_id = r.id)
+        ORDER BY r.id LIMIT 1`,
+      [input.itemName],
+    );
+  }
+  if (!recipe) return null;
+
+  const qty = Number(input.qty ?? 1) > 0 ? Number(input.qty) : 1;
+  const ref = await nextBatchRef(db);
+  const id = await db.insert(
+    `INSERT INTO production_batches
+       (ref, recipe_id, planned_qty, status, created_by, notes, kind, order_id, order_item_id, order_code, item_name)
+     VALUES ($1, $2, $3, 'in_progress', $4, $5, 'dish', $6, $7, $8, $9) RETURNING id`,
+    [
+      ref,
+      recipe.id,
+      qty,
+      input.actor,
+      input.notes ?? null,
+      input.orderId,
+      input.orderItemId,
+      input.orderCode ?? null,
+      input.itemName,
+    ],
+  );
+  const consumed = await drawMaterials(db, id, recipe.id, qty, input.actor, {
+    orderId: input.orderId,
+    note: `Kitchen — ${input.itemName}${input.orderCode ? ` (${input.orderCode})` : ""}`,
+  });
+  return { batch: (await getBatch(db, id))!, consumed };
+}
+
+export type DishConsumption = {
+  material_id: number;
+  material_name: string;
+  qty: number;
+  unit: string;
+  stock_after: number;
+  short: number;
+};
+
+/**
+ * Draw a batch's materials down from stock and write the movement ledger.
+ *
+ * Stock is never allowed to go negative: if the kitchen does not have it, the
+ * draw is capped at what is on hand, the shortfall is reported (so the counter
+ * and admin see it as a purchase suggestion) and the costing still values the
+ * full recipe qty — the dish was made either way.
+ */
+export async function drawMaterials(
+  db: Db,
+  batchId: number,
+  recipeId: number,
+  portions: number,
+  actor: string,
+  context: { orderId?: number | null; note?: string } = {},
+): Promise<DishConsumption[]> {
+  const cost = await getRecipeCost(db, recipeId);
+  const scale = portions / (cost.recipe.output_qty || 1);
+  const consumed: DishConsumption[] = [];
+  await db.transaction(async (tx) => {
+    let running = 0;
+    for (const line of cost.lines) {
+      const qty = Number((line.qty * scale).toFixed(4));
+      if (qty <= 0) continue;
+      const amount = Math.round(line.unit_cost_cents * qty);
+      running += amount;
+      const material = await tx.maybeOne<{ stock_qty: number; unit: string }>(
+        "SELECT stock_qty, unit FROM materials WHERE id = $1 FOR UPDATE",
+        [line.material_id],
+      );
+      const onHand = Number(material?.stock_qty ?? 0);
+      const short = Math.max(0, Number((qty - onHand).toFixed(4)));
+      const taken = Number(Math.min(onHand, qty).toFixed(4));
+      const after = Number((onHand - taken).toFixed(4));
+      await tx.query(
+        "UPDATE materials SET stock_qty = $1 WHERE id = $2",
+        [after, line.material_id],
+      );
+      await tx.query(
+        `INSERT INTO cost_postings (batch_id, material_id, material_name, qty, unit, unit_cost_cents, amount_cents)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [batchId, line.material_id, line.material_name, qty, line.unit, line.unit_cost_cents, amount],
+      );
+      await tx.query(
+        `INSERT INTO material_movements
+           (material_id, delta, stock_after, unit, reason, batch_id, order_id, actor, note)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          line.material_id,
+          -taken,
+          after,
+          material?.unit ?? line.unit,
+          context.orderId ? "order" : "recipe",
+          batchId,
+          context.orderId ?? null,
+          actor,
+          context.note ?? null,
+        ],
+      );
+      consumed.push({
+        material_id: line.material_id,
+        material_name: line.material_name,
+        qty,
+        unit: material?.unit ?? line.unit ?? "unit",
+        stock_after: after,
+        short,
+      });
+    }
+    await tx.query(
+      "UPDATE production_batches SET total_cost_cents = total_cost_cents + $1 WHERE id = $2",
+      [running, batchId],
+    );
+  });
+  return consumed;
+}
+
+/**
+ * The chief tapped Done on a ticket item: close the dish's batch.
+ *
+ * Idempotent — a line with no open batch (a dish without a recipe) simply does
+ * nothing, and a batch already completed is left alone.
+ */
+export async function completeDishBatch(
+  db: Db,
+  orderItemId: number,
+  actor: string,
+): Promise<BatchSummary | null> {
+  const batch = await db.maybeOne<{ id: number }>(
+    `SELECT id FROM production_batches
+      WHERE order_item_id = $1 AND status = 'in_progress'
+      ORDER BY id DESC LIMIT 1`,
+    [orderItemId],
+  );
+  if (!batch) return null;
+  await db.query(
+    `UPDATE production_batches SET status = 'completed', completed_at = now(), notes = COALESCE(notes, $2)
+      WHERE id = $1 AND status = 'in_progress'`,
+    [batch.id, `Completed by ${actor}`],
+  );
+  return getBatch(db, batch.id);
+}
+
+/** What a ticket's items have already consumed (for the kitchen's own display). */
+export async function dishBatchesForOrder(
+  db: Db,
+  orderId: number,
+): Promise<BatchSummary[]> {
+  return db.query<BatchSummary>(
+    `SELECT b.*, r.name AS recipe_name FROM production_batches b
+       JOIN recipes r ON r.id = b.recipe_id
+      WHERE b.order_id = $1 AND b.kind = 'dish'
+      ORDER BY b.id ASC`,
+    [orderId],
+  );
+}
+
+/** Open production runs for the kitchen's "production" section (dish + prep). */
+export async function openProductionRuns(
+  db: Db,
+  limit = 20,
+): Promise<BatchSummary[]> {
+  return db.query<BatchSummary>(
+    `SELECT b.*, r.name AS recipe_name FROM production_batches b
+       JOIN recipes r ON r.id = b.recipe_id
+      WHERE b.status = 'in_progress'
+      ORDER BY CASE WHEN b.kind = 'dish' THEN 0 ELSE 1 END, b.id DESC
+      LIMIT $1`,
+    [limit],
   );
 }
 

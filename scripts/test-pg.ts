@@ -1030,6 +1030,545 @@ async function main() {
   );
   check("low-stock query runs against booleans", Array.isArray(lowStock));
 
+  // ------------------------------------------------ kitchen is production
+  section("Kitchen preparation flows through production");
+  const { startDishBatch, completeDishBatch, dishBatchesForOrder, openProductionRuns } =
+    await import("../lib/production");
+  const biryaniItem = await db.maybeOne<{ id: number; name: string }>(
+    "SELECT id, name FROM menu_items WHERE slug = 'chicken-biryani'",
+  );
+  const biryaniVariant = await db.one<{ id: number }>(
+    "SELECT id FROM item_variants WHERE item_id = $1 ORDER BY id LIMIT 1",
+    [biryaniItem!.id],
+  );
+  const biryaniRecipe = await db.one<{ id: number }>(
+    "SELECT id FROM recipes WHERE menu_item_id = $1 AND active LIMIT 1",
+    [biryaniItem!.id],
+  );
+  const biryaniCost = await getRecipeCost(db, biryaniRecipe.id);
+  const kitOrder = await createOrder(db, {
+    channel: "pickup",
+    customerName: "Kitchen Flow",
+    phone: "0400111222",
+    paymentMethod: "counter",
+    items: [
+      { itemId: biryaniItem!.id, variantId: biryaniVariant.id, qty: 2, spiceLevel: "medium", notes: "" },
+    ],
+  });
+  const kitOrderRow = kitOrder.order;
+  await confirmOrder(db, kitOrderRow.id, "Counter");
+  const kitItems = await db.query<{ id: number; prep_state: string }>(
+    "SELECT id, prep_state FROM order_items WHERE order_id = $1",
+    [kitOrderRow.id],
+  );
+  const chickenBeforeDish = Number(
+    (
+      await db.one<{ stock_qty: number }>(
+        "SELECT stock_qty FROM materials WHERE name = 'Chicken (bone-in)'",
+      )
+    ).stock_qty,
+  );
+  const ordered = await setItemPrepState(db, kitOrderRow.id, kitItems[0].id, "preparing", "Chef Bilal");
+  check("the ticket moves to preparing when an item starts", ordered.status === "preparing");
+  const dishRuns = await dishBatchesForOrder(db, kitOrderRow.id);
+  check(
+    "starting an item opens a production run for it by itself",
+    dishRuns.length === 1 && dishRuns[0].kind === "dish" && dishRuns[0].order_code === ordered.code,
+    dishRuns.map((run) => run.ref),
+  );
+  check(
+    "the run is for the dish's own recipe, at the quantity ordered",
+    dishRuns[0].recipe_id === biryaniRecipe.id && Number(dishRuns[0].planned_qty) === 2,
+    [dishRuns[0].recipe_id, dishRuns[0].planned_qty],
+  );
+  const chickenMat = await db.maybeOne<{ id: number; stock_qty: number }>(
+    "SELECT id, stock_qty FROM materials WHERE name = 'Chicken (bone-in)'",
+  );
+  const chickenLine = biryaniCost.lines.find((line) => line.material_id === chickenMat!.id);
+  check(
+    "the recipe's materials are drawn from stock when the run opens",
+    Boolean(chickenLine),
+    chickenLine?.qty,
+  );
+  const movement = await db.maybeOne<{ delta: number; reason: string; order_id: number }>(
+    "SELECT delta, reason, order_id FROM material_movements WHERE batch_id = $1 AND material_id = $2",
+    [dishRuns[0].id, chickenMat!.id],
+  );
+  check(
+    "…and the draw is in the movement ledger against the order, by weight",
+    Boolean(movement) && Number(movement!.delta) < 0 && movement!.reason === "order" && movement!.order_id === kitOrderRow.id,
+    movement,
+  );
+  const kitChickenAfterStart = await db.one<{ stock_qty: number }>(
+    "SELECT stock_qty FROM materials WHERE id = $1",
+    [chickenMat!.id],
+  );
+  check(
+    "…the weight drawn matches the recipe times the quantity ordered",
+    Math.abs(
+      chickenBeforeDish - Number(kitChickenAfterStart.stock_qty) -
+        (Number(chickenLine?.qty ?? 0) * 2) / (biryaniCost.recipe.output_qty || 1),
+    ) < 0.001,
+    [chickenBeforeDish, kitChickenAfterStart.stock_qty, chickenLine?.qty],
+  );
+
+  // A double tap must not draw the ingredients twice.
+  const restart = await startDishBatch(db, {
+    orderId: kitOrderRow.id,
+    orderItemId: kitItems[0].id,
+    itemName: biryaniItem!.name,
+    menuItemId: biryaniItem!.id,
+    qty: 2,
+    actor: "Chef Bilal",
+  });
+  check(
+    "starting the same item twice does not double-count the ingredients",
+    restart?.batch.id === dishRuns[0].id && restart.consumed.length === 0,
+    restart?.batch.id,
+  );
+
+  const openRuns = await openProductionRuns(db);
+  check(
+    "every dish being cooked shows in the production list",
+    openRuns.some((run) => run.order_item_id === kitItems[0].id),
+    openRuns.map((run) => run.kind),
+  );
+
+  await setItemPrepState(db, kitOrderRow.id, kitItems[0].id, "ready", "Chef Bilal");
+  const closedRun = await getBatch(db, dishRuns[0].id);
+  check(
+    "marking the item done closes its production run, automatically",
+    closedRun?.status === "completed" && Boolean(closedRun?.completed_at),
+    closedRun?.status,
+  );
+  const posted = await db.query<{ material_id: number }>(
+    "SELECT material_id FROM cost_postings WHERE batch_id = $1",
+    [dishRuns[0].id],
+  );
+  check(
+    "…and the cost is posted against it, one row per material",
+    posted.length === biryaniCost.lines.length,
+    posted.length,
+  );
+
+  // Bumping the ticket closes anything the kitchen did not tick off.
+  const bumpOrder = await createOrder(db, {
+    channel: "delivery",
+    customerName: "Bump Flow",
+    phone: "0400111333",
+    paymentMethod: "online",
+    address: "12 Test Street",
+    suburb: "Whalan",
+    postcode: "2770",
+    items: [
+      { itemId: biryaniItem!.id, variantId: biryaniVariant.id, qty: 3, spiceLevel: "hot", notes: "" },
+    ],
+  });
+  const bumpRow = bumpOrder.order;
+  await confirmOrder(db, bumpRow.id, "Counter");
+  const bumpItem = await db.one<{ id: number }>(
+    "SELECT id FROM order_items WHERE order_id = $1",
+    [bumpRow.id],
+  );
+  await setItemPrepState(db, bumpRow.id, bumpItem.id, "preparing", "Chef Bilal");
+  await markOrderReady(db, bumpRow.id, "Chef Bilal");
+  const bumpedRuns = await dishBatchesForOrder(db, bumpRow.id);
+  check(
+    "bumping the ticket closes the production run the kitchen never ticked off",
+    bumpedRuns.length === 1 && bumpedRuns[0].status === "completed",
+    bumpedRuns.map((run) => run.status),
+  );
+
+  // Table service is told dish by dish; delivery waits for the whole ticket.
+  const serviceTable = await db.one<{ id: number; code: string }>(
+    "SELECT id, code FROM dining_tables ORDER BY id LIMIT 1",
+  );
+  const tableFlowOrder = await createOrder(db, {
+    channel: "table",
+    customerName: "Table Guest",
+    phone: "0400111444",
+    paymentMethod: "counter",
+    tableCode: serviceTable.code,
+    items: [
+      { itemId: biryaniItem!.id, variantId: biryaniVariant.id, qty: 1, spiceLevel: "medium", notes: "" },
+    ],
+  });
+  const tableFlowRow = tableFlowOrder.order;
+  await confirmOrder(db, tableFlowRow.id, "Counter");
+  const tableItems = await db.query<{ id: number }>(
+    "SELECT id FROM order_items WHERE order_id = $1",
+    [tableFlowRow.id],
+  );
+  await setItemPrepState(db, tableFlowRow.id, tableItems[0].id, "preparing", "Chef Bilal");
+  await setItemPrepState(db, tableFlowRow.id, tableItems[0].id, "ready", "Chef Bilal");
+  const tableAlert = await db.maybeOne<{ detail: string; department: string }>(
+    "SELECT detail, department FROM staff_alert_events WHERE order_id = $1 AND event_type = 'ready_to_serve' ORDER BY id DESC LIMIT 1",
+    [tableFlowRow.id],
+  );
+  check(
+    "a table order tells the counter item by item, the moment one dish is plated",
+    Boolean(tableAlert) && tableAlert!.department === "counter" && /ready to serve/i.test(tableAlert!.detail),
+    tableAlert,
+  );
+  check(
+    "…naming the dish, not just the code",
+    Boolean(tableAlert) && new RegExp(biryaniItem!.name.split(" ")[0], "i").test(tableAlert!.detail),
+    tableAlert?.detail,
+  );
+  const deliveryAlertCount = await db.one<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM staff_alert_events WHERE order_id = $1 AND event_type = 'ready_to_serve'",
+    [bumpRow.id],
+  );
+  check(
+    "a delivery order is not told dish by dish — it is packed and announced once",
+    Number(deliveryAlertCount.c) === 0,
+    deliveryAlertCount.c,
+  );
+  const deliveryReady = await db.maybeOne<{ event_type: string }>(
+    "SELECT event_type FROM staff_alert_events WHERE order_id = $1 ORDER BY id DESC LIMIT 1",
+    [bumpRow.id],
+  );
+  check(
+    "…as a whole ticket, when it is bumped",
+    deliveryReady?.event_type === "delivery_ready",
+    deliveryReady?.event_type,
+  );
+  const recipeShown = await db.query<{ id: number }>(
+    "SELECT rl.id FROM recipe_lines rl WHERE rl.recipe_id = $1",
+    [biryaniRecipe.id],
+  );
+  check(
+    "the on-fire column has recipe steps to show (one line per material)",
+    recipeShown.length === biryaniCost.lines.length && recipeShown.length > 0,
+    recipeShown.length,
+  );
+
+  // ------------------------------------------------------------ procurement
+  section("Procurement — raw materials, stock on hand, vendors and orders");
+  const procurement = await import("../lib/procurement");
+  const stock = await procurement.stockOnHand(db);
+  const spice = stock.find((row) => /spice|masala|salt/i.test(row.name)) ?? stock[0];
+  check("stock on hand covers every active raw material", stock.length >= 10, stock.length);
+  check(
+    "each raw material carries a restaurant PLU and description, and the vendor's",
+    stock.every((row) => Boolean(row.restaurant_plu) && Boolean(row.restaurant_description)) &&
+      stock.some((row) => Boolean(row.vendor_plu) && Boolean(row.vendor_barcode)),
+    stock.filter((row) => !row.restaurant_plu).map((row) => row.name),
+  );
+  check(
+    "stock on hand is reported in weight/volume AND in packs",
+    stock.every(
+      (row) =>
+        row.quantity_label.endsWith(row.unit) &&
+        row.pack_label.includes("×") &&
+        Math.abs(row.pack_count - row.stock_qty / (row.pack_qty || 1)) < 0.01,
+    ),
+    stock.slice(0, 2).map((row) => [row.quantity_label, row.pack_label]),
+  );
+
+  // 500 g packets × 5 = 2500 g = 2.5 kg, the brief's own example.
+  const pouchId = await procurement.createMaterial(db, {
+    name: "Test spice pouch",
+    restaurantPlu: "KB-TEST-01",
+    restaurantDescription: "Test spice, 500 g packet",
+    category: "Spices & dry goods",
+    unit: "kg",
+    packUnit: "packet",
+    packQty: 0.5,
+    packCostCents: 450,
+    stockQty: 2.5,
+    reorderLevel: 1,
+    supplier: "Khan Wholesale Spices",
+  });
+  const pouchStock = (await procurement.stockOnHand(db)).find((row) => row.id === pouchId)!;
+  check(
+    "five 500 g packets read as 2.5 kg on hand and 5 packets",
+    pouchStock.quantity_label === "2.5 kg" && pouchStock.pack_count === 5 && pouchStock.pack_label.startsWith("5 ×"),
+    [pouchStock.quantity_label, pouchStock.pack_count, pouchStock.pack_label],
+  );
+  check(
+    "…and the pack unit is the word the kitchen uses",
+    pouchStock.pack_label.includes("packet"),
+    pouchStock.pack_label,
+  );
+
+  const vendors = await procurement.listVendors(db);
+  check("vendors are seeded", vendors.length >= 3, vendors.map((v) => v.name));
+  const poultry = vendors.find((vendor) => /poultry/i.test(vendor.name));
+  check("ABC Poultry is a vendor", Boolean(poultry), vendors.map((vendor) => vendor.name));
+  const chickenLinks = (await procurement.listVendorItems(db, poultry!.id)).map((item) => item.material_name.toLowerCase());
+  check(
+    "ABC Poultry is linked to chicken only — its primary materials are all chicken",
+    chickenLinks.length > 0 && chickenLinks.every((name) => name.includes("chicken")),
+    chickenLinks,
+  );
+  check(
+    "…and it is the primary vendor for those, so the suggestion knows who to buy from",
+    (await procurement.listVendorItems(db, poultry!.id)).every((item) => item.is_primary),
+    (await procurement.listVendorItems(db, poultry!.id)).map((item) => [item.material_name, item.is_primary]),
+  );
+  const chickenPrimary = await db.maybeOne<{ primary_vendor_id: number }>(
+    "SELECT primary_vendor_id FROM materials WHERE name = 'Chicken (bone-in)'",
+  );
+  check(
+    "the chicken material names ABC Poultry as its primary vendor",
+    chickenPrimary?.primary_vendor_id === poultry!.id,
+    chickenPrimary?.primary_vendor_id,
+  );
+
+  // A second vendor for the same material: only one may be primary.
+  const altVendor = await procurement.upsertVendor(db, {
+    name: "Test Butcher",
+    contact_name: "Sam",
+    phone: "02 9000 1111",
+    payment_terms: "COD",
+  });
+  await procurement.linkVendorItem(db, {
+    vendorId: altVendor.id,
+    materialId: pouchId,
+    vendorPlu: "TB-500",
+    vendorBarcode: "9312345678901",
+    vendorDescription: "Test spice pouch 500 g",
+    packQty: 0.5,
+    packCostCents: 400,
+    moq: 2,
+    isPrimary: true,
+  });
+  const linked = await db.maybeOne<{ is_primary: boolean }>(
+    "SELECT is_primary FROM vendor_items WHERE vendor_id = $1 AND material_id = $2",
+    [altVendor.id, pouchId],
+  );
+  check("a vendor link stores the vendor's PLU, barcode and description", linked?.is_primary === true);
+  const pouchRow = (await procurement.stockOnHand(db)).find((row) => row.id === pouchId)!;
+  check(
+    "…and the master reads back the vendor's barcode beside ours",
+    pouchRow.vendor_barcode === "9312345678901" && pouchRow.vendor_plu === "TB-500" && pouchRow.restaurant_plu === "KB-TEST-01",
+    [pouchRow.vendor_barcode, pouchRow.vendor_plu, pouchRow.restaurant_plu],
+  );
+
+  // Recipe consumption deducts weight: 100 g of the pouch goes, 0.1 kg.
+  await db.query(
+    "INSERT INTO recipe_lines (recipe_id, material_id, qty, unit) VALUES ($1, $2, 0.1, 'kg')",
+    [biryaniRecipe.id, pouchId],
+  );
+  const stockBeforeCook = Number(
+    (await db.one<{ stock_qty: number }>("SELECT stock_qty FROM materials WHERE id = $1", [pouchId])).stock_qty,
+  );
+  const cookOrder = await createOrder(db, {
+    channel: "pickup",
+    customerName: "Spice Draw",
+    phone: "0400111555",
+    paymentMethod: "counter",
+    items: [
+      { itemId: biryaniItem!.id, variantId: biryaniVariant.id, qty: 1, spiceLevel: "medium", notes: "" },
+    ],
+  });
+  const cookRow = cookOrder.order;
+  await confirmOrder(db, cookRow.id, "Counter");
+  const cookItem = await db.one<{ id: number }>("SELECT id FROM order_items WHERE order_id = $1", [cookRow.id]);
+  await setItemPrepState(db, cookRow.id, cookItem.id, "preparing", "Chef Bilal");
+  const stockAfterCook = Number(
+    (await db.one<{ stock_qty: number }>("SELECT stock_qty FROM materials WHERE id = $1", [pouchId])).stock_qty,
+  );
+  check(
+    "a recipe that says 100 g of spice deducts 0.1 kg from stock on hand",
+    Math.abs(stockBeforeCook - stockAfterCook - 0.1) < 0.001,
+    [stockBeforeCook, stockAfterCook],
+  );
+  const spiceMovement = await db.maybeOne<{ delta: number; unit: string; reason: string }>(
+    "SELECT delta, unit, reason FROM material_movements WHERE material_id = $1 ORDER BY id DESC LIMIT 1",
+    [pouchId],
+  );
+  check(
+    "…with a movement row in the material's own unit",
+    Boolean(spiceMovement) && Number(spiceMovement!.delta) === -0.1 && spiceMovement!.unit === "kg",
+    spiceMovement,
+  );
+
+  // Physical count and a delivery both move stock and leave a trace.
+  const counted = await procurement.recordStockCount(db, {
+    materialId: pouchId,
+    countedQty: 2.4,
+    actor: "Chef Bilal",
+    note: "End of shift count",
+  });
+  check(
+    "a stock count sets the shelf figure and records the difference",
+    Math.abs(counted.after - 2.4) < 0.001 && Math.abs(counted.after - counted.before - counted.delta) < 0.001,
+    counted,
+  );
+  const delivered = await procurement.receiveStock(db, {
+    materialId: pouchId,
+    qty: 1.5,
+    actor: "Counter",
+    note: "Delivery from Test Butcher",
+  });
+  check(
+    "a delivery adds to stock on hand — three more packets makes 3.9 kg",
+    Math.abs(delivered.after - 3.9) < 0.001,
+    delivered.after,
+  );
+
+  // Suggestions: below reorder level, with a vendor and a suggested quantity.
+  await db.query("UPDATE materials SET stock_qty = 0.2 WHERE id = $1", [pouchId]);
+  const suggestions = await procurement.purchaseSuggestions(db);
+  const pouchSuggestion = suggestions.find((row) => row.material.id === pouchId);
+  check(
+    "a material below its reorder level is suggested for purchase",
+    Boolean(pouchSuggestion) && /reorder level/i.test(pouchSuggestion!.reason),
+    pouchSuggestion?.reason,
+  );
+  check(
+    "…with a vendor, a pack count and an estimated cost",
+    pouchSuggestion?.vendor?.id === altVendor.id &&
+      pouchSuggestion.suggested_packs >= 2 &&
+      pouchSuggestion.estimated_cost_cents === pouchSuggestion.suggested_packs * 400,
+    [pouchSuggestion?.vendor?.name, pouchSuggestion?.suggested_packs, pouchSuggestion?.estimated_cost_cents],
+  );
+  check(
+    "…and the quantity is in whole packs, never a fraction of one",
+    Number.isInteger(pouchSuggestion!.suggested_packs),
+    pouchSuggestion?.suggested_packs,
+  );
+  const buying = await procurement.procurementSummary(db);
+  check(
+    "the counter and kitchen header numbers add up",
+    buying.suggestions === suggestions.length && buying.estimated_cents >= (pouchSuggestion?.estimated_cost_cents ?? 0),
+    buying,
+  );
+
+  // Who can raise a purchase order.
+  check(
+    "an administrator, a chief and a counter hand can all raise a purchase order",
+    (await procurement.canRaisePurchaseOrder(db, "admin")) &&
+      (await procurement.canRaisePurchaseOrder(db, "kitchen")) &&
+      (await procurement.canRaisePurchaseOrder(db, "counter")),
+  );
+  await setSetting("procurement_who_can_order", "0", db);
+  check(
+    "…and the setting can close it to administrators only",
+    (await procurement.canRaisePurchaseOrder(db, "admin")) &&
+      !(await procurement.canRaisePurchaseOrder(db, "kitchen")) &&
+      !(await procurement.canRaisePurchaseOrder(db, "counter")),
+  );
+  await setSetting("procurement_who_can_order", "1", db);
+
+  const po = await procurement.createPurchaseOrder(db, {
+    vendorId: altVendor.id,
+    actor: "Chef Bilal",
+    notes: "Raised from the suggestion list",
+    expectedDays: 2,
+    lines: [
+      {
+        materialId: pouchId,
+        packs: pouchSuggestion!.suggested_packs,
+        description: "Test spice, 500 g packet",
+        vendorPlu: "TB-500",
+      },
+    ],
+  });
+  check(
+    "a purchase order is raised against one vendor, with a reference of its own",
+    /^PO-\d{8}-/.test(po.order.reference) && po.order.status === "draft" && po.order.vendor_id === altVendor.id,
+    po.order.reference,
+  );
+  check(
+    "…the line keeps the vendor's PLU and the pack count, and the total adds up",
+    po.lines.length === 1 &&
+      po.lines[0].vendor_plu === "TB-500" &&
+      Math.abs(Number(po.lines[0].qty) - pouchSuggestion!.suggested_packs * 0.5) < 0.01 &&
+      po.order.total_cents === po.lines[0].line_total_cents,
+    [po.lines[0]?.vendor_plu, po.lines[0]?.qty, po.order.total_cents],
+  );
+
+  await procurement.setPurchaseOrderStatus(db, po.order.id, "sent");
+  check(
+    "an order is marked sent",
+    (await procurement.getPurchaseOrder(db, po.order.id))?.order.status === "sent",
+  );
+  const beforeReceive = Number(
+    (await db.one<{ stock_qty: number }>("SELECT stock_qty FROM materials WHERE id = $1", [pouchId])).stock_qty,
+  );
+  const received = await procurement.receivePurchaseOrder(db, { orderId: po.order.id, actor: "Counter" });
+  const afterReceive = Number(
+    (await db.one<{ stock_qty: number }>("SELECT stock_qty FROM materials WHERE id = $1", [pouchId])).stock_qty,
+  );
+  check(
+    "receiving the order puts every line back into stock",
+    received.received === 1 &&
+      Math.abs(afterReceive - beforeReceive - Number(po.lines[0].qty)) < 0.001,
+    [beforeReceive, afterReceive, po.lines[0].qty],
+  );
+  check(
+    "…and the order is closed",
+    (await procurement.getPurchaseOrder(db, po.order.id))?.order.status === "received",
+  );
+  let doubleReceive = false;
+  try {
+    await procurement.receivePurchaseOrder(db, { orderId: po.order.id, actor: "Counter" });
+  } catch {
+    doubleReceive = true;
+  }
+  check("receiving twice is refused", doubleReceive);
+  const receivedLine = await db.maybeOne<{ received_qty: number }>(
+    "SELECT received_qty FROM purchase_order_lines WHERE purchase_order_id = $1",
+    [po.order.id],
+  );
+  check(
+    "…and the line records what actually arrived",
+    Math.abs(Number(receivedLine!.received_qty) - Number(po.lines[0].qty)) < 0.001,
+    receivedLine?.received_qty,
+  );
+
+  // Vendor payments and what is still owed.
+  const partPayment = await procurement.recordVendorPayment(db, {
+    vendorId: altVendor.id,
+    purchaseOrderId: po.order.id,
+    amountCents: 500,
+    method: "bank",
+    reference: "EFT 12345",
+    actor: "Counter",
+  });
+  check(
+    "a vendor payment is recorded against the order it pays",
+    partPayment.amount_cents === 500 && partPayment.po_reference === po.order.reference,
+    [partPayment.amount_cents, partPayment.po_reference],
+  );
+  const balance = (await procurement.vendorBalances(db)).find((row) => row.vendor_id === altVendor.id);
+  check(
+    "what the vendor is owed is what was ordered less what was paid",
+    Boolean(balance) && balance!.outstanding_cents === po.order.total_cents - 500 && balance!.paid_cents === 500,
+    balance,
+  );
+  let zeroPayment = false;
+  try {
+    await procurement.recordVendorPayment(db, { vendorId: altVendor.id, amountCents: 0, actor: "Counter" });
+  } catch {
+    zeroPayment = true;
+  }
+  check("a payment of nothing is refused", zeroPayment);
+  const poPaid = (await procurement.getPurchaseOrder(db, po.order.id))!.order;
+  check(
+    "the order shows what has been paid against it",
+    poPaid.paid_cents === 500 && poPaid.total_cents - poPaid.paid_cents > 0,
+    [poPaid.paid_cents, poPaid.total_cents],
+  );
+  const poText = procurement.purchaseOrderText(poPaid, po.lines, altVendor);
+  check(
+    "the order prints as text a vendor can be sent, with PLU and barcode columns",
+    poText.includes(po.order.reference) && poText.includes(altVendor.name) && /PLU TB-500/.test(poText),
+    poText.split("\n").slice(0, 3),
+  );
+  const movements = await procurement.materialMovements(db, { materialId: pouchId });
+  check(
+    "the stock ledger explains every change: recipe, count, delivery",
+    movements.some((row) => row.reason === "order") &&
+      movements.some((row) => row.reason === "count") &&
+      movements.some((row) => row.reason === "purchase"),
+    [...new Set(movements.map((row) => row.reason))],
+  );
+
+  // The suggestion list reaches the counter and the kitchen, not only admin.
   // ------------------------------------------------------------------ reviews
   section("Reviews, release feed and staff");
   const itemId = items[0].id;
@@ -1869,6 +2408,32 @@ async function main() {
     });
     check("staff can waive the charge entirely", waived.request.charge_cents === 0);
 
+    // An approved request that is meant to play, plays — no second press.
+    const playingRequest = await submitMusicRequest(db, {
+      customerName: "Guest Tester",
+      title: "Play me now",
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    });
+    check(
+      "a YouTube request is recognised as a YouTube link",
+      playingRequest.provider === "youtube",
+      playingRequest.provider,
+    );
+    const playedNow = await approveMusicRequest(db, "Counter Tester", playingRequest.id, {
+      chargeCents: 0,
+    });
+    const afterApproval = await getNowPlaying(db);
+    check(
+      "approving a request starts it on the room's player by itself",
+      afterApproval.status === "playing" && afterApproval.track?.id === playedNow.trackId,
+      [afterApproval.status, afterApproval.track?.id, playedNow.trackId],
+    );
+    check(
+      "…and the YouTube id is handed to the screen, so the small video window can play it",
+      afterApproval.track?.provider === "youtube" &&
+        afterApproval.track.youtubeId === "dQw4w9WgXcQ",
+      afterApproval.track?.youtubeId,
+    );
     section("WhatsApp Business commerce");
 
     const parsed = await parseOrderText(db, "2 chicken biryani and 1 garlic naan");
@@ -2669,6 +3234,33 @@ async function main() {
   // -------------------------------------------------------------------------
   // Navigation: one list, and nothing unreachable
   // -------------------------------------------------------------------------
+  section("Counter metrics go to the order they count");
+  {
+    const counterSource = read("app/counter/page.tsx");
+    check(
+      "a counter metric tile links to the order behind the number",
+      /function MetricCard/.test(counterSource) &&
+        /href=\{`\/counter\?focus=\$\{code\}#order-\$\{code\}`\}/.test(counterSource),
+    );
+    check(
+      "…and each tile that counts orders passes one through",
+      /code=\{paidReady\[0\]\?\.code \?\? null\}/.test(counterSource) &&
+        /code=\{pending\[0\]\?\.code \?\? null\}/.test(counterSource) &&
+        /code=\{kitchen\[0\]\?\.code \?\? null\}/.test(counterSource) &&
+        /code=\{ready\[0\]\?\.code \?\? null\}/.test(counterSource) &&
+        /code=\{parked\[0\]\?\.code \?\? null\}/.test(counterSource),
+    );
+    check(
+      "a tile with no order behind it is not a dead link",
+      /if \(!code\) return <div className="stat-card">\{body\}<\/div>;/.test(counterSource),
+    );
+    check(
+      "every order card has the anchor the metric link jumps to",
+      (counterSource.match(/id=\{`order-\$\{order\.code\}`\}/g) ?? []).length >= 4,
+      (counterSource.match(/id=\{`order-\$\{order\.code\}`\}/g) ?? []).length,
+    );
+  }
+
   section("Navigation");
 
   const { ADMIN_NAV, adminNavLinks, sidebarNav, activeHref } = await import("../lib/nav");
@@ -4080,6 +4672,103 @@ async function main() {
   );
   check("both log tables have row level security on", rls.length === 2 && rls.every((row) => row.relrowsecurity === true), rls);
   check("…and the application, as owner, still reads and writes them", (await countActions()) > 0);
+
+  section("Music requests play — YouTube in a small window, Spotify inside the app");
+  const videoPlayer = read("components/MusicPlayer.tsx");
+  check(
+    "the customer dock shows a small video window for a YouTube track, not a hidden frame",
+    /music-video/.test(videoPlayer) &&
+      /www\.youtube\.com\/embed\//.test(videoPlayer) &&
+      !/width: 1, height: 1/.test(videoPlayer),
+  );
+  check(
+    "…and it drives the real IFrame API so the ad can be seen and skipped",
+    /iframe_api/.test(videoPlayer) &&
+      /player-state|getPlayerState|getCurrentTime/.test(videoPlayer) &&
+      /seekTo/.test(videoPlayer),
+  );
+  check(
+    "…with the ad-skip rule written down: a stalled clock while playing is an ad",
+    /stalled/.test(videoPlayer) && /Ad skipped/.test(videoPlayer),
+  );
+  check(
+    "the staff console plays the room too — a YouTube video window and an embedded player",
+    /music-video|youtube\.com\/embed/.test(read("components/portal/VenuePlayer.tsx")) &&
+      /music-embed|musicEmbedUrl/.test(read("components/portal/VenuePlayer.tsx")),
+  );
+  check(
+    "…and is mounted in the shared music studio used by the counter and admin",
+    /VenuePlayer/.test(read("components/portal/MusicStudio.tsx")),
+  );
+
+  const links = await import("../lib/music-links");
+  check(
+    "a YouTube link of every shape resolves to its video id",
+    links.parseYouTubeId("https://youtu.be/dQw4w9WgXcQ") === "dQw4w9WgXcQ" &&
+      links.parseYouTubeId("https://www.youtube.com/shorts/dQw4w9WgXcQ") === "dQw4w9WgXcQ" &&
+      links.parseYouTubeId("https://music.youtube.com/watch?v=dQw4w9WgXcQ") === "dQw4w9WgXcQ",
+  );
+  check(
+    "a Spotify link becomes an embed that plays inside the solution",
+    links.musicLinkKind("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT") === "embed" &&
+      links.musicEmbedUrl("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT") ===
+        "https://open.spotify.com/embed/track/4cOdK2wGLETKBW3PvgPWqT?utm_source=generator",
+    links.musicEmbedUrl("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"),
+  );
+  check(
+    "…including the international Spotify links the app shares",
+    links.musicEmbedUrl("https://open.spotify.com/intl-en/playlist/37i9dQZF1DXcBWIGoYBM5M") ===
+      "https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M?utm_source=generator",
+  );
+  check(
+    "SoundCloud and Bandcamp links get their own embed players",
+    links.musicLinkKind("https://soundcloud.com/khanbaba/qawwali") === "embed" &&
+      links.musicEmbedUrl("https://soundcloud.com/khanbaba/qawwali")?.startsWith("https://w.soundcloud.com/player/") === true &&
+      links.musicEmbedUrl("https://khanbaba.bandcamp.com/album/lahore")?.startsWith("https://bandcamp.com/EmbeddedPlayer/") === true,
+  );
+  check(
+    "an mp3 is played directly by the audio element, not embedded",
+    links.musicLinkKind("https://cdn.example.com/naat.mp3") === "direct" &&
+      links.musicEmbedUrl("https://cdn.example.com/naat.mp3") === null,
+  );
+  check(
+    "an unknown third-party page is never put into an iframe",
+    links.musicEmbedAllowed("https://evil.example.com/embed") === false &&
+      links.musicEmbedAllowed("https://open.spotify.com/track/x") === true &&
+      links.musicEmbedAllowed("https://www.youtube.com/embed/x") === true,
+  );
+  check(
+    "the dock falls back to asking the guest to press play when a link cannot be embedded",
+    /cannot be embedded/i.test(read("components/MusicPlayer.tsx")) ||
+      /cannot be embedded/i.test(read("components/portal/VenuePlayer.tsx")),
+  );
+
+
+  // --- procurement is wired into the three desks that need it
+  section("Procurement — where it shows, and that it is logged");
+  const source = (file: string) => nodeFs.readFileSync(nodePath.join(process.cwd(), file), "utf8");
+  const counterPanel = source("components/portal/PurchaseSuggestionsPanel.tsx");
+  check(
+    "the counter and the kitchen both render the purchase suggestions",
+    source("app/counter/page.tsx").includes("PurchaseSuggestionsPanel") &&
+      source("app/kitchen/page.tsx").includes("PurchaseSuggestionsPanel"),
+  );
+  check(
+    "…and the same panel is where they raise the order",
+    counterPanel.includes("PurchaseOrderBuilder") &&
+      source("app/api/ops/procurement/route.ts").includes('"kitchen", "counter"'),
+  );
+  check(
+    "procurement lives under admin with vendor management and vendor payment management",
+    source("app/admin/procurement/page.tsx").includes('id="vendor-management"') &&
+      source("app/admin/procurement/page.tsx").includes('id="vendor-payments"') &&
+      source("app/admin/procurement/page.tsx").includes('id="purchase-suggestions"'),
+  );
+  check(
+    "the procurement route is wrapped in the action log like every other staff route",
+    /export const POST = withActionLog\(/.test(source("app/api/ops/procurement/route.ts")),
+  );
+
 
   await harness.close();
 

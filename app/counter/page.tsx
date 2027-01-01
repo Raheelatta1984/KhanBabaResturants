@@ -11,6 +11,7 @@ import { CHANNEL_LABELS } from "@/lib/pricing";
 import { minutesSince } from "@/lib/time";
 import { money } from "@/lib/money";
 import { PortalNav } from "@/components/portal/PortalNav";
+import { PurchaseSuggestionsPanel } from "@/components/portal/PurchaseSuggestionsPanel";
 import { AutoRefresh } from "@/components/portal/AutoRefresh";
 import { ConfirmOrderButton } from "@/components/portal/ConfirmOrderButton";
 import { ClaimLinkButton } from "@/components/portal/ClaimLinkButton";
@@ -36,6 +37,52 @@ const FOCUS_STYLE = {
   boxShadow: "0 0 0 2px rgba(243,171,63,0.22)",
 } as const;
 
+/**
+ * One tile in the counter's metric row. When there is an order behind the
+ * number the tile is a link that carries the staff straight to that order —
+ * the counter asked for exactly that: click a metric, land on the ticket.
+ */
+function MetricCard({
+  label,
+  value,
+  hint,
+  colour,
+  code,
+  raw = false,
+}: {
+  label: string;
+  value: number | string;
+  hint: string;
+  colour?: string;
+  code: string | null;
+  raw?: boolean;
+}) {
+  const body = (
+    <>
+      <span>{label}</span>
+      <b style={{ color: colour }}>
+        {raw ? value : value}
+      </b>
+      <small>{hint}</small>
+      {code ? (
+        <small style={{ color: "var(--blue)" }}>
+          Open {code} <Icon name="arrow" size={11} />
+        </small>
+      ) : null}
+    </>
+  );
+  if (!code) return <div className="stat-card">{body}</div>;
+  return (
+    <Link
+      href={`/counter?focus=${code}#order-${code}`}
+      className="stat-card stat-card-link"
+      title={`Open order ${code}`}
+    >
+      {body}
+    </Link>
+  );
+}
+
 export default async function CounterPage({
   searchParams,
 }: {
@@ -60,8 +107,10 @@ export default async function CounterPage({
     listOrders(db, { status: ["confirmed", "preparing"], limit: 16 }),
     listOrders(db, { status: ["ready", "awaiting_collection"], limit: 16 }),
     orderStats(db),
-    db.one<{ total: number }>(
-      "SELECT COALESCE(SUM(total_cents), 0) AS total FROM orders WHERE payment_status = 'paid' AND created_at::date = CURRENT_DATE",
+    db.one<{ total: number; code: string | null }>(
+      `SELECT COALESCE(SUM(total_cents), 0) AS total,
+              (SELECT code FROM orders WHERE payment_status = 'paid' AND created_at::date = CURRENT_DATE ORDER BY updated_at DESC LIMIT 1) AS code
+         FROM orders WHERE payment_status = 'paid' AND created_at::date = CURRENT_DATE`,
     ),
     parkedOrders(db),
     paidAwaitingAcceptance(db),
@@ -102,41 +151,49 @@ export default async function CounterPage({
           </div>
         </div>
 
+        {/* Each number is the way in to the order it counts: click a metric and
+            the page jumps to that ticket (?focus= highlights and scrolls). */}
         <div className="stat-grid">
-          <div className="stat-card">
-            <span>Paid — accept now</span>
-            <b style={{ color: paidReady.length > 0 ? "var(--green)" : undefined }}>{paidReady.length}</b>
-            <small>Payment cleared, kitchen waiting</small>
-          </div>
-          <div className="stat-card">
-            <span>Table bills parked</span>
-            <b style={{ color: parked.length > 0 ? "var(--accent)" : undefined }}>{parked.length}</b>
-            <small>{money(dineIn.dueCents)} due at the counter</small>
-          </div>
-          <div className="stat-card">
-            <span>Awaiting confirmation</span>
-            <b
-              style={{ color: stats.pending > 0 ? "var(--accent)" : undefined }}
-            >
-              {stats.pending}
-            </b>
-            <small>Accept to release to kitchen</small>
-          </div>
-          <div className="stat-card">
-            <span>In the kitchen</span>
-            <b>{stats.kitchen}</b>
-            <small>Confirmed or cooking</small>
-          </div>
-          <div className="stat-card">
-            <span>Ready / collection</span>
-            <b>{ready.length}</b>
-            <small>Hand to customer or courier</small>
-          </div>
-          <div className="stat-card">
-            <span>Collected today</span>
-            <b>{money(paidToday.total)}</b>
-            <small>{stats.unpaid} unpaid tickets</small>
-          </div>
+          <MetricCard
+            label="Paid — accept now"
+            value={paidReady.length}
+            colour={paidReady.length > 0 ? "var(--green)" : undefined}
+            hint="Payment cleared, kitchen waiting"
+            code={paidReady[0]?.code ?? null}
+          />
+          <MetricCard
+            label="Table bills parked"
+            value={parked.length}
+            colour={parked.length > 0 ? "var(--accent)" : undefined}
+            hint={`${money(dineIn.dueCents)} due at the counter`}
+            code={parked[0]?.code ?? null}
+          />
+          <MetricCard
+            label="Awaiting confirmation"
+            value={stats.pending}
+            colour={stats.pending > 0 ? "var(--accent)" : undefined}
+            hint="Accept to release to kitchen"
+            code={pending[0]?.code ?? null}
+          />
+          <MetricCard
+            label="In the kitchen"
+            value={stats.kitchen}
+            hint="Confirmed or cooking"
+            code={kitchen[0]?.code ?? null}
+          />
+          <MetricCard
+            label="Ready / collection"
+            value={ready.length}
+            hint="Hand to customer or courier"
+            code={ready[0]?.code ?? null}
+          />
+          <MetricCard
+            label="Collected today"
+            value={money(paidToday.total)}
+            hint={`${stats.unpaid} unpaid tickets`}
+            code={paidToday.code ?? null}
+            raw
+          />
         </div>
 
         <section style={{ marginBottom: 30 }}>
@@ -170,6 +227,7 @@ export default async function CounterPage({
                   return (
                     <article
                       key={order.id}
+                      id={`order-${order.code}`}
                       data-order-id={order.id}
                       className="panel"
                       style={
@@ -343,6 +401,7 @@ export default async function CounterPage({
               {paidReady.map((order) => (
                 <article
                   key={order.id}
+                  id={`order-${order.code}`}
                   className="panel"
                   style={
                     order.code === focus
@@ -399,6 +458,7 @@ export default async function CounterPage({
               {[...parked, ...tableDue.filter((order) => !parked.some((held) => held.id === order.id))].map((order) => (
                 <article
                   key={order.id}
+                  id={`order-${order.code}`}
                   className="panel"
                   style={
                     order.code === focus
@@ -603,6 +663,7 @@ export default async function CounterPage({
                   return (
                     <article
                       key={order.id}
+                      id={`order-${order.code}`}
                       className="panel"
                       style={order.code === focus ? FOCUS_STYLE : undefined}
                     >
@@ -673,6 +734,8 @@ export default async function CounterPage({
             </div>
           )}
         </section>
+
+        <PurchaseSuggestionsPanel role={session.role} />
       </main>
     </div>
   );

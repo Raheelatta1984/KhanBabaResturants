@@ -1209,6 +1209,7 @@ export async function seedDatabase(db: Database): Promise<{ seeded: boolean }> {
     await seedPlatformExpansion(tx);
     await seedLahoreAndWhatsApp(tx);
     await seedDeliveryZones(tx);
+    await seedProcurement(tx);
     return { seeded: true };
   });
 }
@@ -1612,6 +1613,161 @@ async function seedWhatsNew(db: Database) {
  */
 function demoTrackingToken(code: string): string {
   return `demo-${code.toLowerCase()}-token`;
+}
+
+/**
+ * Procurement seed: three vendors the kitchen actually deals with, each linked
+ * to the raw materials they supply, with the vendor's own PLU, barcode and
+ * description beside ours. Stock on hand is left as the material ledger has it
+ * (shops already counted) so the purchase suggestion has something to suggest.
+ */
+async function seedProcurement(db: Database): Promise<void> {
+  const existing = await db.one<{ c: number }>("SELECT COUNT(*) AS c FROM vendors");
+  if (Number(existing.c) > 0) return;
+
+  const vendors: {
+    name: string;
+    contact: string;
+    phone: string;
+    email: string;
+    abn: string;
+    suburb: string;
+    postcode: string;
+    terms: string;
+    bank: string;
+    bsb: string;
+    account: string;
+  }[] = [
+    {
+      name: "ABC Poultry",
+      contact: "Ali Rahman",
+      phone: "02 9675 1188",
+      email: "orders@abcpoultry.com.au",
+      abn: "51 123 456 789",
+      suburb: "Auburn",
+      postcode: "2144",
+      terms: "7 days",
+      bank: "Commonwealth Bank",
+      bsb: "062-000",
+      account: "1234 5678",
+    },
+    {
+      name: "Sydney Halal Meats",
+      contact: "Yusuf Demir",
+      phone: "02 9756 4400",
+      email: "sales@sydneyhalalmeats.com.au",
+      abn: "62 987 654 321",
+      suburb: "Greenacre",
+      postcode: "2190",
+      terms: "14 days",
+      bank: "ANZ",
+      bsb: "012-345",
+      account: "9876 5432",
+    },
+    {
+      name: "Khan Wholesale Spices",
+      contact: "Farah Khan",
+      phone: "02 9636 7722",
+      email: "farah@khanwholesale.com.au",
+      abn: "48 555 121 990",
+      suburb: "Blacktown",
+      postcode: "2148",
+      terms: "COD",
+      bank: "Westpac",
+      bsb: "032-000",
+      account: "5555 1212",
+    },
+  ];
+
+  const vendorIds = new Map<string, number>();
+  for (const vendor of vendors) {
+    const id = await db.insert(
+      `INSERT INTO vendors (name, contact_name, phone, email, abn, suburb, postcode, payment_terms,
+         bank_name, bank_bsb, bank_account)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+      [
+        vendor.name,
+        vendor.contact,
+        vendor.phone,
+        vendor.email,
+        vendor.abn,
+        vendor.suburb,
+        vendor.postcode,
+        vendor.terms,
+        vendor.bank,
+        vendor.bsb,
+        vendor.account,
+      ],
+    );
+    vendorIds.set(vendor.name, id);
+  }
+
+  const materials = await db.query<{
+    id: number;
+    name: string;
+    unit: string;
+    pack_qty: number;
+    pack_cost_cents: number;
+    sku: string | null;
+  }>("SELECT id, name, unit, pack_qty, pack_cost_cents, sku FROM materials ORDER BY id");
+
+  let plu = 1000;
+  for (const material of materials) {
+    plu += 7;
+    const lower = material.name.toLowerCase();
+    // ABC Poultry deals in chicken only — the brief's own example of a vendor
+    // that is the primary source for one raw material, not a general store.
+    const isChicken = lower.includes("chicken");
+    const isMeat = isChicken || lower.includes("lamb") || lower.includes("beef") || lower.includes("mutton");
+    const vendorName = isChicken
+      ? "ABC Poultry"
+      : isMeat
+        ? "Sydney Halal Meats"
+        : "Khan Wholesale Spices";
+    const vendorId = vendorIds.get(vendorName);
+    if (!vendorId) continue;
+    const packName =
+      material.unit === "kg" ? "bag" : material.unit === "L" ? "bottle" : lower.includes("packet") ? "packet" : "pack";
+    const description = isMeat
+      ? `${material.name}, fresh, halal certified`
+      : `${material.name}, restaurant grade`;
+
+    await db.query(
+      `UPDATE materials
+          SET restaurant_plu = $1, restaurant_description = $2, category = $3,
+              pack_unit = $4, primary_vendor_id = $5
+        WHERE id = $6`,
+      [
+        `KB-${String(plu).padStart(5, "0")}`,
+        description,
+        isMeat ? "Meat & poultry" : lower.includes("spice") || lower.includes("masala") || lower.includes("salt")
+          ? "Spices & dry goods"
+          : "General",
+        packName,
+        vendorId,
+        material.id,
+      ],
+    );
+
+    await db.query(
+      `INSERT INTO vendor_items
+         (vendor_id, material_id, vendor_plu, vendor_barcode, vendor_description,
+          pack_qty, pack_cost_cents, moq, is_primary, lead_days)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,TRUE,$9)
+       ON CONFLICT (vendor_id, material_id) DO NOTHING`,
+      [
+        vendorId,
+        material.id,
+        `${vendorName.split(" ").map((part) => part[0]).join("").toUpperCase()}-${plu}`,
+        `93${String(1100000000 + plu * 737).padStart(11, "0")}`.slice(0, 13),
+        `${description} — ${material.pack_qty} ${material.unit} ${packName}`,
+        material.pack_qty,
+        material.pack_cost_cents,
+        1,
+        isChicken ? 1 : 2,
+      ],
+    );
+  }
 }
 
 async function seedProductionAndOrders(db: Database) {
